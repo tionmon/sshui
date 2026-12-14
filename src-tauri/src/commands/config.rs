@@ -1,8 +1,8 @@
-use ssh_at_core::config::{SshConfig, HostEntry};
-use std::net::IpAddr;
 use serde::Serialize;
+use ssh_at_core::config::{HostEntry, SshConfig};
+use std::net::IpAddr;
 
-// 定义结构化的验证错误，前端根据 code 查翻译
+// Structured validation errors translated by code on the frontend
 #[derive(Serialize)]
 #[serde(tag = "code", content = "params")]
 enum ValidationError {
@@ -17,18 +17,19 @@ enum ValidationError {
     HostNameLabelInvalidHyphen { label: String },
     HostNameInvalidChar { ch: String, label: String },
     PortInvalid,
-    UserRequired,
-    IdentityFileRequired,
-    IdentityFileEmpty,
     IdentityFileExpandFailed,
     IdentityFileNotExist { path: String },
     ForwardInvalid { kind: String, value: String },
+    InvalidControlChars { field: String },
 }
 
 impl std::fmt::Display for ValidationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        // 序列化为 JSON，前端解析后查翻译
-        write!(f, "{}", serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string()))
+        write!(
+            f,
+            "{}",
+            serde_json::to_string(self).unwrap_or_else(|_| "{}".to_string())
+        )
     }
 }
 
@@ -38,7 +39,17 @@ impl From<ValidationError> for String {
     }
 }
 
-// Validation helper: check if hostname is valid IP or domain
+fn check_no_control_chars(field: &str, value: &str) -> Result<(), ValidationError> {
+    if value.contains(['\r', '\n', '\0']) {
+        return Err(ValidationError::InvalidControlChars {
+            field: field.to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Validate hostname: accepts IPv4/IPv6 (non-unspecified), single-label hostnames
+/// (e.g. `localhost`, `bastion`), RFC 1035 domains, and OpenSSH `%` tokens.
 fn validate_hostname(hostname: &str) -> Result<(), ValidationError> {
     let trimmed = hostname.trim();
 
@@ -46,48 +57,59 @@ fn validate_hostname(hostname: &str) -> Result<(), ValidationError> {
         return Err(ValidationError::HostNameEmpty);
     }
 
-    // Try parse as IP address with proper validation
+    check_no_control_chars("HostName", trimmed)?;
+
+    if trimmed.contains(char::is_whitespace) {
+        return Err(ValidationError::HostNameInvalidDomain {
+            value: trimmed.to_string(),
+        });
+    }
+
+    // Try parse as IP address
     if let Ok(ip) = trimmed.parse::<IpAddr>() {
-        match ip {
-            IpAddr::V4(ipv4) => {
-                if ipv4.is_unspecified() {
-                    return Err(ValidationError::HostNameInvalidIp { value: trimmed.to_string() });
-                }
-            }
-            IpAddr::V6(ipv6) => {
-                if ipv6.is_unspecified() {
-                    return Err(ValidationError::HostNameInvalidIp { value: trimmed.to_string() });
-                }
-            }
+        let unspec = match ip {
+            IpAddr::V4(v4) => v4.is_unspecified(),
+            IpAddr::V6(v6) => v6.is_unspecified(),
+        };
+        if unspec {
+            return Err(ValidationError::HostNameInvalidIp {
+                value: trimmed.to_string(),
+            });
         }
         return Ok(());
     }
 
-    // Validate as domain name (RFC 1035 rules)
-    if !trimmed.contains('.') {
-        return Err(ValidationError::HostNameInvalidDomain { value: trimmed.to_string() });
+    // OpenSSH supports tokens like %h / %n in HostName
+    if trimmed.contains('%') {
+        return Ok(());
     }
 
     if trimmed.len() > 253 {
-        return Err(ValidationError::HostNameTooLong { length: trimmed.len() });
+        return Err(ValidationError::HostNameTooLong {
+            length: trimmed.len(),
+        });
     }
 
-    // Validate each label (segment between dots)
+    // Validate each label (supports both single-label like `localhost` and multi-label domains)
     for label in trimmed.split('.') {
         if label.is_empty() {
             return Err(ValidationError::HostNameConsecutiveDots);
         }
         if label.len() > 63 {
-            return Err(ValidationError::HostNameLabelTooLong { label: label.to_string() });
+            return Err(ValidationError::HostNameLabelTooLong {
+                label: label.to_string(),
+            });
         }
         if label.starts_with('-') || label.ends_with('-') {
-            return Err(ValidationError::HostNameLabelInvalidHyphen { label: label.to_string() });
+            return Err(ValidationError::HostNameLabelInvalidHyphen {
+                label: label.to_string(),
+            });
         }
         for ch in label.chars() {
-            if !ch.is_alphanumeric() && ch != '-' {
+            if !ch.is_ascii_alphanumeric() && ch != '-' && ch != '_' {
                 return Err(ValidationError::HostNameInvalidChar {
                     ch: ch.to_string(),
-                    label: label.to_string()
+                    label: label.to_string(),
                 });
             }
         }
@@ -96,7 +118,6 @@ fn validate_hostname(hostname: &str) -> Result<(), ValidationError> {
     Ok(())
 }
 
-// Validation helper: check if port is in valid range
 fn validate_port(port: u16) -> Result<(), ValidationError> {
     if port == 0 {
         return Err(ValidationError::PortInvalid);
@@ -104,31 +125,41 @@ fn validate_port(port: u16) -> Result<(), ValidationError> {
     Ok(())
 }
 
-// Validation helper: check if identity file exists (REQUIRED field)
-fn validate_identity_file(identity_file: &Option<std::path::PathBuf>) -> Result<(), ValidationError> {
-    // Identity file is required for SSH authentication
-    let identity_file = identity_file.as_ref()
-        .ok_or(ValidationError::IdentityFileRequired)?;
+/// IdentityFile is optional so users can add hosts using SSH password auth or default keys/ssh-agent.
+/// When specified, expand `~/` or `~\` and verify the file exists.
+fn validate_identity_file(
+    identity_file: &Option<std::path::PathBuf>,
+) -> Result<(), ValidationError> {
+    let Some(identity_file) = identity_file.as_ref() else {
+        return Ok(());
+    };
 
     let path_str = identity_file.to_string_lossy();
     let trimmed = path_str.trim();
 
     if trimmed.is_empty() {
-        return Err(ValidationError::IdentityFileEmpty);
+        return Ok(());
     }
 
-    let expanded_path = if let Some(stripped) = trimmed.strip_prefix("~/") {
+    check_no_control_chars("IdentityFile", trimmed)?;
+
+    let expanded_path = if let Some(stripped) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
         if let Some(home) = dirs::home_dir() {
             home.join(stripped)
         } else {
             return Err(ValidationError::IdentityFileExpandFailed);
         }
     } else {
-        identity_file.clone()
+        std::path::PathBuf::from(trimmed)
     };
 
     if !expanded_path.exists() {
-        return Err(ValidationError::IdentityFileNotExist { path: trimmed.to_string() });
+        return Err(ValidationError::IdentityFileNotExist {
+            path: trimmed.to_string(),
+        });
     }
 
     Ok(())
@@ -139,10 +170,9 @@ fn is_socket_path(s: &str) -> bool {
 }
 
 fn is_port(s: &str) -> bool {
-    s.parse::<u16>().is_ok()
+    s.parse::<u16>().is_ok_and(|p| p > 0)
 }
 
-/// `[bind_address:]port` (bind may be `*`, a host, or `[ipv6]`) or a Unix socket path.
 fn is_listen_spec(s: &str) -> bool {
     if is_socket_path(s) || is_port(s) {
         return true;
@@ -153,7 +183,6 @@ fn is_listen_spec(s: &str) -> bool {
     }
 }
 
-/// `host:port` (host may be `[ipv6]`) or a Unix socket path.
 fn is_destination_spec(s: &str) -> bool {
     if is_socket_path(s) {
         return true;
@@ -164,15 +193,12 @@ fn is_destination_spec(s: &str) -> bool {
     }
 }
 
-/// Validate a LocalForward/RemoteForward/DynamicForward value as written in
-/// ssh_config. Note the config form separates listener and destination with a
-/// space (`8080 localhost:80`); the `-L 8080:localhost:80` command-line form makes
-/// OpenSSH reject the whole config file.
 fn validate_forward(kind: &str, value: &str) -> Result<(), ValidationError> {
+    check_no_control_chars(kind, value)?;
     let parts: Vec<&str> = value.split_whitespace().collect();
     let ok = match (kind, parts.as_slice()) {
         ("DynamicForward", [listen]) => is_listen_spec(listen),
-        ("RemoteForward", [listen]) => is_listen_spec(listen), // remote dynamic (SOCKS) forward
+        ("RemoteForward", [listen]) => is_listen_spec(listen),
         ("LocalForward" | "RemoteForward", [listen, dest]) => {
             is_listen_spec(listen) && is_destination_spec(dest)
         }
@@ -188,7 +214,13 @@ fn validate_forward(kind: &str, value: &str) -> Result<(), ValidationError> {
     }
 }
 
-// Unified validation for HostEntry
+fn is_wildcard_pattern(host: &str) -> bool {
+    host.contains('*') || host.contains('?')
+}
+
+/// Unified validation for HostEntry.
+/// Allows omitting `IdentityFile` (password / ssh-agent / default key auth) and omitting
+/// `User` (defaults to current OS username) or `HostName` on wildcard patterns like `Host *`.
 fn validate_entry(entry: &HostEntry) -> Result<(), ValidationError> {
     for (kind, values) in [
         ("LocalForward", &entry.local_forward),
@@ -200,82 +232,56 @@ fn validate_entry(entry: &HostEntry) -> Result<(), ValidationError> {
         }
     }
 
-    // Validate host name
     if entry.host.trim().is_empty() {
         return Err(ValidationError::HostRequired);
     }
+    check_no_control_chars("Host", &entry.host)?;
 
-    // Validate hostname (IP or domain)
     if let Some(ref hostname) = entry.hostname {
-        validate_hostname(hostname)?;
-    } else {
+        if !hostname.trim().is_empty() {
+            validate_hostname(hostname)?;
+        } else if !is_wildcard_pattern(&entry.host) {
+            return Err(ValidationError::HostNameRequired);
+        }
+    } else if !is_wildcard_pattern(&entry.host) {
         return Err(ValidationError::HostNameRequired);
     }
 
-    // Validate user
-    if entry.user.as_ref().is_none_or(|u| u.trim().is_empty()) {
-        return Err(ValidationError::UserRequired);
+    if let Some(ref user) = entry.user {
+        check_no_control_chars("User", user)?;
     }
 
-    // Validate port if provided
     if let Some(port) = entry.port {
         validate_port(port)?;
     }
 
-    // Validate identity file (REQUIRED)
     validate_identity_file(&entry.identity_file)?;
+
+    for (field, opt) in [
+        ("ProxyJump", &entry.proxy_jump),
+        ("ProxyCommand", &entry.proxy_command),
+        ("StrictHostKeyChecking", &entry.strict_host_key_checking),
+        ("PubkeyAcceptedKeyTypes", &entry.pubkey_accepted_key_types),
+        ("HostKeyAlgorithms", &entry.host_key_algorithms),
+    ] {
+        if let Some(v) = opt {
+            check_no_control_chars(field, v)?;
+        }
+    }
+
+    for (k, v) in &entry.extra_options {
+        check_no_control_chars("ExtraOptionKey", k)?;
+        check_no_control_chars(k, v)?;
+    }
 
     Ok(())
 }
 
 #[tauri::command]
-pub async fn test_simple() -> Result<String, String> {
-    Ok("Hello".to_string())
-}
-
-#[tauri::command]
 pub async fn load_ssh_config() -> Result<SshConfig, String> {
-    eprintln!("[COMMAND] load_ssh_config called");
-
-    // Use spawn_blocking to execute in a dedicated blocking thread pool
-    let config = tokio::task::spawn_blocking(|| {
-        eprintln!("[COMMAND] In blocking thread pool");
-
-        let handle = std::thread::Builder::new()
-            .name("load-config-sync".to_string())
-            .stack_size(64 * 1024 * 1024) // 64MB stack
-            .spawn(|| {
-                eprintln!("[COMMAND] In 64MB stack thread");
-
-                let home = dirs::home_dir()
-                    .ok_or("Failed to get home directory")?;
-                let config_path = home.join(".ssh/config");
-
-                if !config_path.exists() {
-                    return Ok(SshConfig {
-                        hosts: vec![],
-                        global_options: std::collections::HashMap::new(),
-                    });
-                }
-
-                let content = std::fs::read_to_string(&config_path)
-                    .map_err(|e| format!("Failed to read config: {}", e))?;
-
-                eprintln!("[COMMAND] Parsing {} bytes", content.len());
-
-                ssh_at_core::config::simple_parser::parse_ssh_config(&content)
-                    .map_err(|e| format!("Parse error: {}", e))
-            })
-            .map_err(|e| format!("Failed to spawn thread: {}", e))?;
-
-        handle.join()
-            .map_err(|e| format!("Thread panicked: {:?}", e))?
-    })
-    .await
-    .map_err(|e| format!("Task join error: {}", e))??;
-
-    eprintln!("[COMMAND] Successfully loaded {} hosts", config.hosts.len());
-    Ok(config)
+    ssh_at_core::config::load_config()
+        .await
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -319,19 +325,17 @@ pub async fn search_hosts(query: String) -> Result<Vec<HostEntry>, String> {
 
 #[tauri::command]
 pub async fn serialize_ssh_config(config: SshConfig) -> Result<String, String> {
-    ssh_at_core::config::serialize_ssh_config(&config)
-        .map_err(|e| e.to_string())
+    ssh_at_core::config::serialize_ssh_config(&config).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
 pub async fn parse_ssh_config(content: String) -> Result<SshConfig, String> {
-    ssh_at_core::config::simple_parser::parse_ssh_config(&content)
-        .map_err(|e| e.to_string())
+    ssh_at_core::config::simple_parser::parse_ssh_config(&content).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::validate_forward;
+    use super::*;
 
     #[test]
     fn accepts_valid_forwards() {
@@ -352,7 +356,6 @@ mod tests {
     #[test]
     fn rejects_invalid_forwards() {
         for (kind, value) in [
-            // Command-line -L syntax: OpenSSH reports "Missing target argument"
             ("LocalForward", "8080:localhost:80"),
             ("LocalForward", "8080"),
             ("LocalForward", "8080 localhost"),
@@ -363,5 +366,25 @@ mod tests {
         ] {
             assert!(validate_forward(kind, value).is_err(), "{kind} {value}");
         }
+    }
+
+    #[test]
+    fn allows_password_auth_hosts_and_single_label_hostnames() {
+        let mut entry = HostEntry::new("localbox".into());
+        entry.hostname = Some("localhost".into());
+        entry.user = Some("root".into());
+        entry.port = Some(22);
+        entry.identity_file = None;
+        assert!(validate_entry(&entry).is_ok());
+
+        // Wildcard Host * without hostname/user/identity_file
+        let wildcard = HostEntry::new("*".into());
+        assert!(validate_entry(&wildcard).is_ok());
+
+        // Newline injection is rejected
+        let mut evil = HostEntry::new("evil".into());
+        evil.hostname = Some("10.0.0.1".into());
+        evil.user = Some("root\nProxyCommand sh".into());
+        assert!(validate_entry(&evil).is_err());
     }
 }
