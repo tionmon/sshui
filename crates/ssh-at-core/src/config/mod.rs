@@ -1,32 +1,19 @@
-pub mod parser;
-pub mod simple_parser;
 pub mod crud;
+pub mod simple_parser;
 
-use serde::{Deserialize, Serialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SshConfig {
     pub hosts: Vec<HostEntry>,
+    #[serde(default)]
     pub global_options: HashMap<String, String>,
-}
-
-// Simplified version for Tauri IPC - avoid nested HashMap
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct HostEntrySimple {
-    pub host: String,
-    pub hostname: Option<String>,
-    pub user: Option<String>,
-    pub port: Option<u16>,
-    pub identity_file: Option<String>,  // PathBuf -> String
-    pub proxy_jump: Option<String>,
-    pub proxy_command: Option<String>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SshConfigSimple {
-    pub hosts: Vec<HostEntrySimple>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub includes: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preserved_blocks: Vec<String>,
 }
 
 /// Accepts `null`, a single string (legacy single-value form) or an array of strings.
@@ -65,13 +52,17 @@ where
     match value {
         None => Ok(None),
         Some(serde_json::Value::String(s)) => {
-            if s.is_empty() {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
                 Ok(None)
             } else {
-                Ok(Some(PathBuf::from(s)))
+                Ok(Some(PathBuf::from(trimmed)))
             }
-        },
-        Some(v) => Err(D::Error::custom(format!("Expected string for identity_file, got: {:?}", v))),
+        }
+        Some(v) => Err(D::Error::custom(format!(
+            "Expected string for identity_file, got: {:?}",
+            v
+        ))),
     }
 }
 
@@ -83,6 +74,8 @@ pub struct HostEntry {
     pub port: Option<u16>,
     #[serde(default, deserialize_with = "deserialize_pathbuf")]
     pub identity_file: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_identity_files: Vec<PathBuf>,
     pub proxy_jump: Option<String>,
     pub proxy_command: Option<String>,
     pub forward_agent: Option<bool>,
@@ -113,6 +106,7 @@ impl HostEntry {
             user: None,
             port: None,
             identity_file: None,
+            extra_identity_files: Vec::new(),
             proxy_jump: None,
             proxy_command: None,
             forward_agent: None,
@@ -133,7 +127,10 @@ impl HostEntry {
 }
 
 // Re-export CRUD functions
-pub use crud::{load_config, load_config_sync, save_config, add_host, update_host, delete_host, search_hosts, serialize_ssh_config};
+pub use crud::{
+    add_host, delete_host, load_config, load_config_sync, save_config, search_hosts,
+    serialize_ssh_config, update_host,
+};
 
 #[cfg(test)]
 mod tests {
@@ -152,5 +149,6 @@ mod tests {
         let minimal: HostEntry = serde_json::from_str(r#"{"host":"b"}"#).unwrap();
         assert!(minimal.local_forward.is_empty());
         assert!(minimal.extra_options.is_empty());
+        assert!(minimal.identity_file.is_none());
     }
 }

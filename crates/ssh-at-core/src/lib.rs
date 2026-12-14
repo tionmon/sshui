@@ -1,6 +1,5 @@
 pub mod config;
 pub mod keys;
-pub mod proxy;
 
-pub use config::{SshConfig, HostEntry};
+pub use config::{HostEntry, SshConfig};
 pub use keys::{KeyInfo, KeyType};

@@ -1,8 +1,10 @@
-use serde::{Deserialize, Serialize};
 use anyhow::Result;
-use std::path::PathBuf;
-use tokio::fs;
+use serde::{Deserialize, Serialize};
 use sha2::Digest;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupInfo {
@@ -14,10 +16,21 @@ pub struct BackupInfo {
     pub size_bytes: i64,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn default_backup_limit() -> u32 {
+    10
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct AppSettings {
+    #[serde(default = "default_true")]
     pub auto_backup: bool,
+    #[serde(default = "default_backup_limit")]
     pub backup_limit: u32,
+    #[serde(default = "default_true")]
     pub confirm_delete: bool,
 }
 
@@ -31,24 +44,119 @@ impl Default for AppSettings {
     }
 }
 
-/// Get backup directory
-fn get_backup_dir_impl(home: Option<&std::path::Path>) -> PathBuf {
-    home.map(|h| h.join(".ssh-at").join("backups"))
-        .or_else(|| dirs::home_dir().map(|h| h.join(".ssh-at").join("backups")))
-        .unwrap_or_else(|| PathBuf::from(".ssh-at/backups"))
+fn resolve_home(home: Option<&Path>) -> Result<PathBuf> {
+    home.map(|h| h.to_path_buf())
+        .or_else(dirs::home_dir)
+        .ok_or_else(|| anyhow::anyhow!("Cannot determine user home directory"))
 }
 
-/// Load settings from ~/.ssh-at/settings.json
-async fn load_settings() -> AppSettings {
-    load_settings_impl(None).await
+fn get_backup_dir_impl(home: Option<&Path>) -> Result<PathBuf> {
+    Ok(resolve_home(home)?.join(".ssh-at").join("backups"))
 }
 
-async fn load_settings_impl(home: Option<&std::path::Path>) -> AppSettings {
-    let settings_path = home.map(|h| h.join(".ssh-at").join("settings.json"))
-        .or_else(|| dirs::home_dir().map(|h| h.join(".ssh-at").join("settings.json")))
-        .unwrap_or_else(|| PathBuf::from(".ssh-at/settings.json"));
+/// Deterministic 52-bit positive ID derived from the backup filename stem
+/// (fits safely in JS IEEE-754 number without colliding on same-second mtime).
+fn backup_id_from_stem(stem: &str) -> i64 {
+    let digest = sha2::Sha256::digest(stem.as_bytes());
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&digest[..8]);
+    let raw = u64::from_be_bytes(bytes) & ((1u64 << 52) - 1);
+    if raw == 0 { 1 } else { raw as i64 }
+}
 
-    if let Ok(content) = fs::read_to_string(&settings_path).await {
+fn count_hosts(content: &str) -> i32 {
+    content
+        .lines()
+        .filter(|line| {
+            let trimmed = line.trim_start();
+            if trimmed.len() < 5 {
+                return false;
+            }
+            let bytes = trimmed.as_bytes();
+            trimmed[..4].eq_ignore_ascii_case("host")
+                && matches!(bytes[4], b' ' | b'\t' | b'=')
+        })
+        .count() as i32
+}
+
+#[cfg(unix)]
+fn set_dir_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn set_dir_private(_path: &Path) {}
+
+#[cfg(unix)]
+fn set_file_private(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn set_file_private(_path: &Path) {}
+
+fn atomic_write_private(target: &Path, content: &str) -> Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Target path has no parent directory"))?;
+    std::fs::create_dir_all(parent)?;
+    set_dir_private(parent);
+
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("config");
+    let temp_path = parent.join(format!(
+        ".{}.sshui-{}-{}.tmp",
+        file_name,
+        std::process::id(),
+        seq
+    ));
+
+    let write_res = (|| -> Result<()> {
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&temp_path)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+        }
+        #[cfg(not(unix))]
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+        }
+        set_file_private(&temp_path);
+        std::fs::rename(&temp_path, target)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&temp_path);
+    }
+    write_res
+}
+
+fn load_settings_sync(home: Option<&Path>) -> AppSettings {
+    let Ok(home_dir) = resolve_home(home) else {
+        return AppSettings::default();
+    };
+    let settings_path = home_dir.join(".ssh-at").join("settings.json");
+
+    if let Ok(content) = std::fs::read_to_string(&settings_path) {
         if let Ok(settings) = serde_json::from_str::<AppSettings>(&content) {
             return settings;
         }
@@ -57,11 +165,14 @@ async fn load_settings_impl(home: Option<&std::path::Path>) -> AppSettings {
     AppSettings::default()
 }
 
-/// Create a backup of the SSH config
-pub async fn create_backup(config_content: &str) -> Result<BackupInfo> {
-    let settings = load_settings().await;
+/// Create a backup of the SSH config synchronously (safe to call from spawn_blocking).
+pub fn create_backup_sync(config_content: &str) -> Result<BackupInfo> {
+    create_backup_sync_impl(config_content, None)
+}
 
-    // 如果 auto_backup 关闭，直接返回空的 BackupInfo
+fn create_backup_sync_impl(config_content: &str, home: Option<&Path>) -> Result<BackupInfo> {
+    let settings = load_settings_sync(home);
+
     if !settings.auto_backup {
         return Ok(BackupInfo {
             id: 0,
@@ -73,83 +184,98 @@ pub async fn create_backup(config_content: &str) -> Result<BackupInfo> {
         });
     }
 
-    let limit = settings.backup_limit as usize;
-    create_backup_with_limit_impl(config_content, limit, None).await
+    let limit = (settings.backup_limit as usize).max(1);
+    create_backup_with_limit_sync_impl(config_content, limit, home)
 }
 
-/// Create a backup of the SSH config with custom limit
-pub async fn create_backup_with_limit(config_content: &str, limit: usize) -> Result<BackupInfo> {
-    create_backup_with_limit_impl(config_content, limit, None).await
-}
+fn create_backup_with_limit_sync_impl(
+    config_content: &str,
+    limit: usize,
+    home: Option<&Path>,
+) -> Result<BackupInfo> {
+    let backup_dir = get_backup_dir_impl(home)?;
+    if let Some(ssh_at_dir) = backup_dir.parent() {
+        std::fs::create_dir_all(ssh_at_dir)?;
+        set_dir_private(ssh_at_dir);
+    }
+    std::fs::create_dir_all(&backup_dir)?;
+    set_dir_private(&backup_dir);
 
-async fn create_backup_with_limit_impl(config_content: &str, limit: usize, home: Option<&std::path::Path>) -> Result<BackupInfo> {
-    let backup_dir = get_backup_dir_impl(home);
-    fs::create_dir_all(&backup_dir).await?;
+    let now = chrono::Local::now();
+    let base_timestamp = now.format("%Y%m%d_%H%M%S_%3f").to_string();
 
-    let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-    let backup_file = backup_dir.join(format!("{}.config", timestamp));
+    // Ensure unique filename even for back-to-back writes within the same millisecond
+    let mut timestamp = base_timestamp.clone();
+    let mut backup_file = backup_dir.join(format!("{}.config", timestamp));
+    let mut suffix = 1u32;
+    while backup_file.exists() {
+        timestamp = format!("{}_{:03}", base_timestamp, suffix);
+        backup_file = backup_dir.join(format!("{}.config", timestamp));
+        suffix += 1;
+    }
 
-    // Write backup file
-    fs::write(&backup_file, config_content).await?;
+    atomic_write_private(&backup_file, config_content)?;
 
-    // Calculate hash
     let hash = format!("{:x}", sha2::Sha256::digest(config_content.as_bytes()));
-
-    // Count hosts (simple count of "Host " lines)
-    let host_count = config_content.lines()
-        .filter(|line| line.trim().starts_with("Host "))
-        .count() as i32;
-
+    let host_count = count_hosts(config_content);
     let size_bytes = config_content.len() as i64;
 
     let backup_info = BackupInfo {
-        id: chrono::Local::now().timestamp(),
-        timestamp: timestamp.clone(),
+        id: backup_id_from_stem(&timestamp),
+        timestamp,
         file_path: backup_file.to_string_lossy().to_string(),
         config_hash: hash,
         host_count,
         size_bytes,
     };
 
-    // Clean up old backups with custom limit
-    cleanup_old_backups_with_limit_impl(limit, home).await?;
+    cleanup_old_backups_with_limit_sync_impl(limit.max(1), home)?;
 
     Ok(backup_info)
 }
 
-/// List all backups
-pub async fn list_backups() -> Result<Vec<BackupInfo>> {
-    list_backups_impl(None).await
+/// Create a backup of the SSH config
+pub async fn create_backup(config_content: &str) -> Result<BackupInfo> {
+    let content = config_content.to_string();
+    tokio::task::spawn_blocking(move || create_backup_sync(&content))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))?
 }
 
-async fn list_backups_impl(home: Option<&std::path::Path>) -> Result<Vec<BackupInfo>> {
-    let backup_dir = get_backup_dir_impl(home);
+/// Create a backup of the SSH config with custom limit
+pub async fn create_backup_with_limit(config_content: &str, limit: usize) -> Result<BackupInfo> {
+    let content = config_content.to_string();
+    tokio::task::spawn_blocking(move || create_backup_with_limit_sync_impl(&content, limit, None))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))?
+}
+
+fn list_backups_sync_impl(home: Option<&Path>) -> Result<Vec<BackupInfo>> {
+    let backup_dir = get_backup_dir_impl(home)?;
 
     if !backup_dir.exists() {
         return Ok(vec![]);
     }
 
     let mut backups = Vec::new();
-    let mut entries = fs::read_dir(&backup_dir).await?;
-
-    while let Some(entry) = entries.next_entry().await? {
+    for entry in std::fs::read_dir(&backup_dir)? {
+        let entry = entry?;
         let path = entry.path();
 
-        if path.extension().is_some_and(|ext| ext == "config") {
-            if let Ok(content) = fs::read_to_string(&path).await {
-                let metadata = fs::metadata(&path).await?;
-                let timestamp = path.file_stem()
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "config") {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                let metadata = std::fs::metadata(&path)?;
+                let timestamp = path
+                    .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("unknown")
                     .to_string();
 
                 let hash = format!("{:x}", sha2::Sha256::digest(content.as_bytes()));
-                let host_count = content.lines()
-                    .filter(|line| line.trim().starts_with("Host "))
-                    .count() as i32;
+                let host_count = count_hosts(&content);
 
                 backups.push(BackupInfo {
-                    id: metadata.modified()?.duration_since(std::time::UNIX_EPOCH)?.as_secs() as i64,
+                    id: backup_id_from_stem(&timestamp),
                     timestamp,
                     file_path: path.to_string_lossy().to_string(),
                     config_hash: hash,
@@ -160,61 +286,104 @@ async fn list_backups_impl(home: Option<&std::path::Path>) -> Result<Vec<BackupI
         }
     }
 
-    // Sort by timestamp descending
     backups.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
 
     Ok(backups)
 }
 
-/// Restore backup by copying to ~/.ssh/config
-pub async fn restore_backup(backup_id: i64) -> Result<()> {
-    let backups = list_backups().await?;
+/// List all backups
+pub async fn list_backups() -> Result<Vec<BackupInfo>> {
+    tokio::task::spawn_blocking(|| list_backups_sync_impl(None))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))?
+}
 
-    let backup = backups.iter()
-        .find(|b| b.id == backup_id)
-        .ok_or_else(|| anyhow::anyhow!("Backup not found"))?;
-
-    // Read backup content first before any operations
-    let backup_content = fs::read_to_string(&backup.file_path).await?;
-
-    let config_path = dirs::home_dir()
-        .map(|h| h.join(".ssh").join("config"))
-        .unwrap_or_else(|| PathBuf::from(".ssh/config"));
-
-    // Create backup of current config before restoring
-    if config_path.exists() {
-        let current_content = fs::read_to_string(&config_path).await?;
-        create_backup(&current_content).await?;
+fn find_backup_path_by_id(backup_id: i64, home: Option<&Path>) -> Result<Option<PathBuf>> {
+    let backup_dir = get_backup_dir_impl(home)?;
+    if !backup_dir.exists() {
+        return Ok(None);
     }
 
-    // Restore from backup content (not file path, as cleanup may have deleted it)
-    fs::write(&config_path, backup_content).await?;
+    for entry in std::fs::read_dir(&backup_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "config") {
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("unknown");
+            if backup_id_from_stem(stem) == backup_id {
+                return Ok(Some(path));
+            }
+        }
+    }
+    Ok(None)
+}
 
+fn restore_backup_sync_impl(backup_id: i64, home: Option<&Path>) -> Result<()> {
+    let backup_path = find_backup_path_by_id(backup_id, home)?
+        .ok_or_else(|| anyhow::anyhow!("Backup not found"))?;
+
+    // Read backup content before creating a new snapshot (cleanup might prune the old file)
+    let backup_content = std::fs::read_to_string(&backup_path)?;
+
+    let ssh_dir = resolve_home(home)?.join(".ssh");
+    let config_path = ssh_dir.join("config");
+
+    if config_path.exists() {
+        let current_content = std::fs::read_to_string(&config_path)?;
+        create_backup_sync_impl(&current_content, home)?;
+    }
+
+    atomic_write_private(&config_path, &backup_content)?;
+    Ok(())
+}
+
+/// Restore backup by atomically writing it to ~/.ssh/config
+pub async fn restore_backup(backup_id: i64) -> Result<()> {
+    tokio::task::spawn_blocking(move || restore_backup_sync_impl(backup_id, None))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))?
+}
+
+fn delete_backup_sync_impl(backup_id: i64, home: Option<&Path>) -> Result<()> {
+    let backup_path = find_backup_path_by_id(backup_id, home)?
+        .ok_or_else(|| anyhow::anyhow!("Backup not found"))?;
+
+    std::fs::remove_file(&backup_path)?;
     Ok(())
 }
 
 /// Delete a backup
 pub async fn delete_backup(backup_id: i64) -> Result<()> {
-    let backups = list_backups().await?;
-
-    let backup = backups.iter()
-        .find(|b| b.id == backup_id)
-        .ok_or_else(|| anyhow::anyhow!("Backup not found"))?;
-
-    fs::remove_file(&backup.file_path).await?;
-
-    Ok(())
+    tokio::task::spawn_blocking(move || delete_backup_sync_impl(backup_id, None))
+        .await
+        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))?
 }
 
-/// Clean up old backups, keeping only the last N backups
-async fn cleanup_old_backups_with_limit_impl(limit: usize, home: Option<&std::path::Path>) -> Result<()> {
-    let mut backups = list_backups_impl(home).await?;
+/// Clean up old backups using filename sorting only (avoids re-reading and hashing every file).
+fn cleanup_old_backups_with_limit_sync_impl(limit: usize, home: Option<&Path>) -> Result<()> {
+    let backup_dir = get_backup_dir_impl(home)?;
+    if !backup_dir.exists() {
+        return Ok(());
+    }
 
-    if backups.len() > limit {
-        backups.sort_by(|a, b| b.timestamp.cmp(&a.timestamp));
+    let keep = limit.max(1);
+    let mut files: Vec<(String, PathBuf)> = Vec::new();
+    for entry in std::fs::read_dir(&backup_dir)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_file() && path.extension().is_some_and(|ext| ext == "config") {
+            let stem = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or_default()
+                .to_string();
+            files.push((stem, path));
+        }
+    }
 
-        for backup in backups.iter().skip(limit) {
-            let _ = fs::remove_file(&backup.file_path).await;
+    if files.len() > keep {
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        for (_, path) in files.into_iter().skip(keep) {
+            let _ = std::fs::remove_file(path);
         }
     }
 
@@ -225,36 +394,23 @@ async fn cleanup_old_backups_with_limit_impl(limit: usize, home: Option<&std::pa
 mod tests {
     use super::*;
     use tempfile::TempDir;
-    use std::sync::Mutex;
 
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn setup_test_env() -> (TempDir, std::sync::MutexGuard<'static, ()>) {
-        let guard = TEST_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    fn setup_test_env() -> TempDir {
         let temp_dir = TempDir::new().unwrap();
-
-        // Create settings.json with default values for tests
         let settings_dir = temp_dir.path().join(".ssh-at");
         std::fs::create_dir_all(&settings_dir).unwrap();
         let settings_path = settings_dir.join("settings.json");
-        let settings = AppSettings {
-            auto_backup: true,
-            backup_limit: 10,
-            confirm_delete: true,
-        };
+        let settings = AppSettings::default();
         std::fs::write(&settings_path, serde_json::to_string(&settings).unwrap()).unwrap();
-
-        (temp_dir, guard)
+        temp_dir
     }
 
-    #[tokio::test]
-    async fn test_create_backup() {
-        let (temp_dir, _guard) = setup_test_env();
-        let temp_path = temp_dir.path().to_path_buf();
-        drop(_guard);
-
+    #[test]
+    fn test_create_backup() {
+        let temp_dir = setup_test_env();
         let config_content = "Host test\n    HostName example.com\n    User admin\n";
-        let backup = create_backup_with_limit_impl(config_content, 10, Some(&temp_path)).await.unwrap();
+        let backup =
+            create_backup_with_limit_sync_impl(config_content, 10, Some(temp_dir.path())).unwrap();
 
         assert_eq!(backup.host_count, 1);
         assert_eq!(backup.size_bytes, config_content.len() as i64);
@@ -262,133 +418,84 @@ mod tests {
         assert!(PathBuf::from(&backup.file_path).exists());
     }
 
-    #[tokio::test]
-    async fn test_list_backups_empty() {
-        let (temp_dir, _guard) = setup_test_env();
-        let temp_path = temp_dir.path().to_path_buf();
-        drop(_guard);
-
-        let backups = list_backups_impl(Some(&temp_path)).await.unwrap();
+    #[test]
+    fn test_list_backups_empty() {
+        let temp_dir = setup_test_env();
+        let backups = list_backups_sync_impl(Some(temp_dir.path())).unwrap();
         assert_eq!(backups.len(), 0);
     }
 
-    #[tokio::test]
-    async fn test_list_backups_multiple() {
-        let (temp_dir, _guard) = setup_test_env();
-        let temp_path = temp_dir.path().to_path_buf();
-        drop(_guard);
+    #[test]
+    fn test_same_second_backups_do_not_collide() {
+        let temp_dir = setup_test_env();
+        let b1 = create_backup_with_limit_sync_impl("Host a\n", 10, Some(temp_dir.path())).unwrap();
+        let b2 = create_backup_with_limit_sync_impl("Host b\n", 10, Some(temp_dir.path())).unwrap();
 
-        let backup_dir = get_backup_dir_impl(Some(&temp_path));
-        fs::create_dir_all(&backup_dir).await.unwrap();
+        assert_ne!(b1.file_path, b2.file_path);
+        assert_ne!(b1.id, b2.id);
+        assert_ne!(b1.config_hash, b2.config_hash);
 
-        let timestamp1 = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-        let backup_file1 = backup_dir.join(format!("{}.config", timestamp1));
-        fs::write(&backup_file1, "Host test1\n    HostName example.com\n").await.unwrap();
-
-        tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-
-        let timestamp2 = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-        let backup_file2 = backup_dir.join(format!("{}.config", timestamp2));
-        fs::write(&backup_file2, "Host test2\n    HostName example.org\n").await.unwrap();
-
-        let backups = list_backups_impl(Some(&temp_path)).await.unwrap();
-
+        let backups = list_backups_sync_impl(Some(temp_dir.path())).unwrap();
         assert_eq!(backups.len(), 2);
-        assert!(backups[0].timestamp > backups[1].timestamp);
     }
 
-    #[tokio::test]
-    async fn test_backup_hash_uniqueness() {
-        let (temp_dir, _guard) = setup_test_env();
-        let temp_path = temp_dir.path().to_path_buf();
-        drop(_guard);
-
-        let backup_dir = get_backup_dir_impl(Some(&temp_path));
-        fs::create_dir_all(&backup_dir).await.unwrap();
-
-        let backup1 = create_backup_with_limit_impl("Host test1\n", 10, Some(&temp_path)).await.unwrap();
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-        let backup2 = create_backup_with_limit_impl("Host test2\n", 10, Some(&temp_path)).await.unwrap();
-
-        assert_ne!(backup1.config_hash, backup2.config_hash);
-    }
-
-    #[tokio::test]
-    async fn test_delete_backup() {
-        let (temp_dir, _guard) = setup_test_env();
-        let temp_path = temp_dir.path().to_path_buf();
-        drop(_guard);
-
-        let backup = create_backup_with_limit_impl("Host test\n", 10, Some(&temp_path)).await.unwrap();
+    #[test]
+    fn test_delete_backup() {
+        let temp_dir = setup_test_env();
+        let backup =
+            create_backup_with_limit_sync_impl("Host test\n", 10, Some(temp_dir.path())).unwrap();
 
         assert!(PathBuf::from(&backup.file_path).exists());
+        delete_backup_sync_impl(backup.id, Some(temp_dir.path())).unwrap();
 
-        let backups_before = list_backups_impl(Some(&temp_path)).await.unwrap();
-        assert_eq!(backups_before.len(), 1);
-
-        fs::remove_file(&backup.file_path).await.unwrap();
-
-        let backups_after = list_backups_impl(Some(&temp_path)).await.unwrap();
+        let backups_after = list_backups_sync_impl(Some(temp_dir.path())).unwrap();
         assert_eq!(backups_after.len(), 0);
     }
 
-    #[tokio::test]
-    async fn test_restore_backup() {
-        let (temp_dir, _guard) = setup_test_env();
-        let temp_path = temp_dir.path().to_path_buf();
-        drop(_guard);
+    #[test]
+    fn test_restore_backup_creates_ssh_dir_and_snapshots_current() {
+        let temp_dir = setup_test_env();
+        let original = "Host original\n  HostName original.com\n";
+        let backup =
+            create_backup_with_limit_sync_impl(original, 10, Some(temp_dir.path())).unwrap();
 
-        let ssh_dir = temp_path.join(".ssh");
-        tokio::fs::create_dir_all(&ssh_dir).await.unwrap();
-        let config_path = ssh_dir.join("config");
+        // Restore when ~/.ssh/ does not even exist yet
+        restore_backup_sync_impl(backup.id, Some(temp_dir.path())).unwrap();
+        let config_path = temp_dir.path().join(".ssh").join("config");
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
 
-        let original_content = "Host original\n    HostName original.com\n";
-        tokio::fs::write(&config_path, original_content).await.unwrap();
-
-        let backup_dir = get_backup_dir_impl(Some(&temp_path));
-        fs::create_dir_all(&backup_dir).await.unwrap();
-
-        let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
-        let backup_file = backup_dir.join(format!("{}.config", timestamp));
-        fs::write(&backup_file, original_content).await.unwrap();
-
-        let backups = list_backups_impl(Some(&temp_path)).await.unwrap();
-        assert!(!backups.is_empty());
-
-        let new_content = "Host modified\n    HostName modified.com\n";
-        tokio::fs::write(&config_path, new_content).await.unwrap();
-
-        let backup_content = fs::read_to_string(&backup_file).await.unwrap();
-        fs::write(&config_path, backup_content).await.unwrap();
-
-        let restored_content = tokio::fs::read_to_string(&config_path).await.unwrap();
-        assert_eq!(restored_content, original_content);
+        // Modify and restore again -> should snapshot modified config
+        std::fs::write(&config_path, "Host modified\n").unwrap();
+        restore_backup_sync_impl(backup.id, Some(temp_dir.path())).unwrap();
+        assert_eq!(std::fs::read_to_string(&config_path).unwrap(), original);
+        assert_eq!(list_backups_sync_impl(Some(temp_dir.path())).unwrap().len(), 2);
     }
 
-    #[tokio::test]
-    async fn test_cleanup_old_backups() {
-        let (temp_dir, _guard) = setup_test_env();
-        let temp_path = temp_dir.path().to_path_buf();
-        drop(_guard);
+    #[test]
+    fn test_cleanup_old_backups_respects_limit_and_zero_floor() {
+        let temp_dir = setup_test_env();
 
-        for _i in 0..15 {
-            create_backup_with_limit_impl("Host test\n", 10, Some(&temp_path)).await.unwrap();
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
+        for i in 0..15 {
+            create_backup_with_limit_sync_impl(
+                &format!("Host test{}\n", i),
+                10,
+                Some(temp_dir.path()),
+            )
+            .unwrap();
         }
+        assert_eq!(list_backups_sync_impl(Some(temp_dir.path())).unwrap().len(), 10);
 
-        let backups = list_backups_impl(Some(&temp_path)).await.unwrap();
-        assert!(backups.len() <= 10);
+        // limit = 0 must still retain at least 1 backup
+        create_backup_with_limit_sync_impl("Host newest\n", 0, Some(temp_dir.path())).unwrap();
+        assert_eq!(list_backups_sync_impl(Some(temp_dir.path())).unwrap().len(), 1);
     }
 
-    #[tokio::test]
-    async fn test_backup_host_count() {
-        let (temp_dir, _guard) = setup_test_env();
-        let temp_path = temp_dir.path().to_path_buf();
-        drop(_guard);
-
-        let config = "Host server1\n    HostName s1.com\n\nHost server2\n    HostName s2.com\n\nHost server3\n    HostName s3.com\n";
-        let backup = create_backup_with_limit_impl(config, 10, Some(&temp_path)).await.unwrap();
-
+    #[test]
+    fn test_backup_host_count_case_and_equals() {
+        let temp_dir = setup_test_env();
+        let config = "Host server1\nhost\tserver2\nHOST=server3\nHostName ignore.me\n";
+        let backup =
+            create_backup_with_limit_sync_impl(config, 10, Some(temp_dir.path())).unwrap();
         assert_eq!(backup.host_count, 3);
     }
 }

@@ -1,6 +1,17 @@
 use super::types::KeyType;
 use anyhow::Result;
+use std::path::Path;
+use std::process::Stdio;
 use tokio::process::Command;
+
+#[cfg(windows)]
+fn hide_window(cmd: &mut Command) {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn hide_window(_cmd: &mut Command) {}
 
 /// Generate SSH key using ssh-keygen
 pub async fn generate_key(
@@ -10,6 +21,11 @@ pub async fn generate_key(
     passphrase: Option<&str>,
     bits: Option<u32>,
 ) -> Result<()> {
+    let target = Path::new(path);
+    if target.exists() || Path::new(&format!("{}.pub", path)).exists() {
+        anyhow::bail!("A key file with that name already exists");
+    }
+
     let type_arg = match key_type {
         KeyType::RSA => "rsa",
         KeyType::Ed25519 => "ed25519",
@@ -18,10 +34,24 @@ pub async fn generate_key(
         KeyType::Unknown => anyhow::bail!("Cannot generate key of unknown type"),
     };
 
+    if let Some(parent) = target.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = tokio::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700)).await;
+        }
+    }
+
     let mut cmd = Command::new("ssh-keygen");
-    cmd.arg("-t").arg(type_arg)
-       .arg("-f").arg(path)
-       .arg("-N").arg(passphrase.unwrap_or(""));
+    hide_window(&mut cmd);
+    cmd.stdin(Stdio::null())
+        .arg("-t")
+        .arg(type_arg)
+        .arg("-f")
+        .arg(path)
+        .arg("-N")
+        .arg(passphrase.unwrap_or(""));
 
     if let Some(bits) = bits {
         cmd.arg("-b").arg(bits.to_string());
@@ -35,7 +65,7 @@ pub async fn generate_key(
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("ssh-keygen failed: {}", stderr);
+        anyhow::bail!("ssh-keygen failed: {}", stderr.trim());
     }
 
     // Set private key file permissions to 600 on Unix systems
@@ -51,7 +81,10 @@ pub async fn generate_key(
 
 /// Get fingerprint of an SSH key
 pub async fn get_fingerprint(path: &str) -> Result<String> {
-    let output = Command::new("ssh-keygen")
+    let mut cmd = Command::new("ssh-keygen");
+    hide_window(&mut cmd);
+    let output = cmd
+        .stdin(Stdio::null())
         .arg("-lf")
         .arg(path)
         .arg("-E")
@@ -61,7 +94,7 @@ pub async fn get_fingerprint(path: &str) -> Result<String> {
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        anyhow::bail!("ssh-keygen failed: {}", stderr);
+        anyhow::bail!("ssh-keygen failed: {}", stderr.trim());
     }
 
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -90,7 +123,10 @@ mod tests {
         assert!(result.is_ok());
         assert!(key_path.exists());
 
-        // Check permissions on Unix
+        // Refuses to overwrite existing key
+        let dup = generate_key(KeyType::RSA, key_path_str, None, None, None).await;
+        assert!(dup.is_err());
+
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -139,8 +175,10 @@ mod tests {
         assert!(result.is_ok());
         assert!(key_path.exists());
 
-        // Verify key is encrypted by trying to read it with empty passphrase
-        let output = Command::new("ssh-keygen")
+        let mut cmd = Command::new("ssh-keygen");
+        hide_window(&mut cmd);
+        let output = cmd
+            .stdin(Stdio::null())
             .arg("-y")
             .arg("-f")
             .arg(key_path_str)
@@ -150,7 +188,6 @@ mod tests {
             .await
             .unwrap();
 
-        // Should fail with "incorrect passphrase" error
         assert!(!output.status.success());
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(stderr.contains("passphrase") || stderr.contains("decrypt"));

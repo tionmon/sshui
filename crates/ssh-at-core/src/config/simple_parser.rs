@@ -1,129 +1,146 @@
+use super::{HostEntry, SshConfig};
 use anyhow::Result;
-use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use super::{SshConfig, HostEntry};
 
-/// Simple line-by-line parser that doesn't use pest
-pub fn parse_ssh_config(content: &str) -> Result<SshConfig> {
-    let mut visited_files = HashSet::new();
-    let mut configs_to_merge = Vec::new();
-    let mut files_to_process = vec![(content.to_string(), 0)];
-
-    while let Some((current_content, depth)) = files_to_process.pop() {
-        if depth > 10 {
-            anyhow::bail!("Include depth limit exceeded (max 10)");
-        }
-
-        let mut config = SshConfig {
-            hosts: Vec::new(),
-            global_options: HashMap::new(),
-        };
-
-        let mut current_host: Option<HostEntry> = None;
-        let mut includes_to_process: Vec<PathBuf> = Vec::new();
-
-        for line in current_content.lines() {
-            let trimmed = line.trim();
-
-            // Skip empty lines and comments
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-
-            // Split on whitespace
-            let parts: Vec<&str> = trimmed.split_whitespace().collect();
-            if parts.is_empty() {
-                continue;
-            }
-
-            let key = parts[0];
-            let value = if parts.len() > 1 {
-                parts[1..].join(" ")
-            } else {
-                continue;
-            };
-
-            // Check if it's a Host entry
-            if key.eq_ignore_ascii_case("Host") {
-                // Save previous host if exists
-                if let Some(host) = current_host.take() {
-                    config.hosts.push(host);
-                }
-                current_host = Some(HostEntry::new(value));
-                continue;
-            }
-
-            // Check if it's an Include directive
-            if key.eq_ignore_ascii_case("Include") {
-                let include_path = expand_tilde(&value);
-                includes_to_process.push(include_path);
-                continue;
-            }
-
-            // It's an option
-            if let Some(ref mut host) = current_host {
-                // Host-specific option
-                apply_option_to_host(host, key, &value);
-            } else {
-                // Global option
-                config.global_options.insert(key.to_string(), value);
-            }
-        }
-
-        // Save last host if exists
-        if let Some(host) = current_host {
-            config.hosts.push(host);
-        }
-
-        configs_to_merge.push(config);
-
-        // Process includes
-        for include_path in includes_to_process {
-            if visited_files.contains(&include_path) {
-                continue;
-            }
-
-            if !include_path.exists() {
-                continue;
-            }
-
-            visited_files.insert(include_path.clone());
-
-            if let Ok(include_content) = std::fs::read_to_string(&include_path) {
-                files_to_process.push((include_content, depth + 1));
-            }
-        }
+/// Split an OpenSSH config directive line into `(keyword, value)` while preserving
+/// internal whitespace inside `value` and supporting `Key Value`, `Key=Value`, and `Key = Value`.
+fn split_directive(trimmed: &str) -> Option<(&str, &str)> {
+    let sep_idx = trimmed.find(|c: char| c.is_whitespace() || c == '=')?;
+    let key = &trimmed[..sep_idx];
+    if key.is_empty() {
+        return None;
     }
 
-    // Merge all configs
-    let mut final_config = SshConfig {
-        hosts: Vec::new(),
-        global_options: HashMap::new(),
-    };
-
-    for config in configs_to_merge {
-        final_config.hosts.extend(config.hosts);
-        final_config.global_options.extend(config.global_options);
+    let mut rest = trimmed[sep_idx..].trim_start();
+    if let Some(after_eq) = rest.strip_prefix('=') {
+        rest = after_eq.trim_start();
     }
 
-    Ok(final_config)
+    let value = rest.trim_end();
+    if value.is_empty() {
+        return None;
+    }
+
+    Some((key, value))
 }
 
-fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(stripped) = path.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(stripped);
+fn unquote_path(value: &str) -> &str {
+    if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
+        &value[1..value.len() - 1]
+    } else {
+        value
+    }
+}
+
+/// Line-by-line OpenSSH config parser.
+///
+/// Preserves `Include` directives and `Match` blocks instead of flattening external
+/// files or absorbing `Match` clauses into the preceding `Host` entry.
+pub fn parse_ssh_config(content: &str) -> Result<SshConfig> {
+    let mut config = SshConfig::default();
+    let mut current_host: Option<HostEntry> = None;
+    let mut current_match: Option<Vec<String>> = None;
+
+    for raw_line in content.lines() {
+        let trimmed = raw_line.trim();
+
+        // Preserve lines inside a Match block until the next Host or Match header
+        if let Some(ref mut match_lines) = current_match {
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                if let Some((key, value)) = split_directive(trimmed) {
+                    if key.eq_ignore_ascii_case("Host") {
+                        let block = current_match.take().unwrap();
+                        config.preserved_blocks.push(block.join("\n"));
+                        current_host = Some(HostEntry::new(value.to_string()));
+                        continue;
+                    }
+                    if key.eq_ignore_ascii_case("Match") {
+                        let block = current_match.take().unwrap();
+                        config.preserved_blocks.push(block.join("\n"));
+                        current_match = Some(vec![raw_line.trim_end().to_string()]);
+                        continue;
+                    }
+                }
+            }
+            if !trimmed.is_empty() || !match_lines.is_empty() {
+                match_lines.push(raw_line.trim_end().to_string());
+            }
+            continue;
+        }
+
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+
+        let Some((key, value)) = split_directive(trimmed) else {
+            continue;
+        };
+
+        if key.eq_ignore_ascii_case("Host") {
+            if let Some(host) = current_host.take() {
+                config.hosts.push(host);
+            }
+            current_host = Some(HostEntry::new(value.to_string()));
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("Match") {
+            if let Some(host) = current_host.take() {
+                config.hosts.push(host);
+            }
+            current_match = Some(vec![raw_line.trim_end().to_string()]);
+            continue;
+        }
+
+        if key.eq_ignore_ascii_case("Include") {
+            if current_host.is_none() {
+                config.includes.push(value.to_string());
+            } else if let Some(ref mut host) = current_host {
+                // Keep conditional Include inside its Host entry
+                host.extra_options
+                    .insert(key.to_string(), value.to_string());
+            }
+            continue;
+        }
+
+        if let Some(ref mut host) = current_host {
+            apply_option_to_host(host, key, value);
+        } else {
+            config
+                .global_options
+                .insert(key.to_string(), value.to_string());
         }
     }
-    PathBuf::from(path)
+
+    if let Some(host) = current_host {
+        config.hosts.push(host);
+    }
+
+    if let Some(mut block) = current_match {
+        while block.last().is_some_and(|l| l.trim().is_empty()) {
+            block.pop();
+        }
+        if !block.is_empty() {
+            config.preserved_blocks.push(block.join("\n"));
+        }
+    }
+
+    Ok(config)
 }
 
 fn apply_option_to_host(host: &mut HostEntry, key: &str, value: &str) {
-    match key.to_lowercase().as_str() {
+    match key.to_ascii_lowercase().as_str() {
         "hostname" => host.hostname = Some(value.to_string()),
         "user" => host.user = Some(value.to_string()),
         "port" => host.port = value.parse().ok(),
-        "identityfile" => host.identity_file = Some(PathBuf::from(value)),
+        "identityfile" => {
+            let path = PathBuf::from(unquote_path(value));
+            if host.identity_file.is_none() {
+                host.identity_file = Some(path);
+            } else {
+                host.extra_identity_files.push(path);
+            }
+        }
         "proxyjump" => host.proxy_jump = Some(value.to_string()),
         "proxycommand" => host.proxy_command = Some(value.to_string()),
         "forwardagent" => host.forward_agent = parse_yes_no(value),
@@ -142,13 +159,14 @@ fn apply_option_to_host(host: &mut HostEntry, key: &str, value: &str) {
         }
         "hostkeyalgorithms" => host.host_key_algorithms = Some(value.to_string()),
         _ => {
-            host.extra_options.insert(key.to_string(), value.to_string());
+            host.extra_options
+                .insert(key.to_string(), value.to_string());
         }
     }
 }
 
 fn parse_yes_no(value: &str) -> Option<bool> {
-    match value.to_lowercase().as_str() {
+    match value.to_ascii_lowercase().as_str() {
         "yes" | "true" => Some(true),
         "no" | "false" => Some(false),
         _ => None,
@@ -165,14 +183,56 @@ mod tests {
             "Host tunnel\n  LocalForward 8080 localhost:80\n  LocalForward 8443 localhost:443\n  DynamicForward 1080\n",
         )
         .unwrap();
-        assert_eq!(config.hosts[0].local_forward, vec!["8080 localhost:80", "8443 localhost:443"]);
+        assert_eq!(
+            config.hosts[0].local_forward,
+            vec!["8080 localhost:80", "8443 localhost:443"]
+        );
         assert_eq!(config.hosts[0].dynamic_forward, vec!["1080"]);
     }
 
     #[test]
     fn maps_pubkey_accepted_algorithms_alias() {
         let config = parse_ssh_config("Host old\n  PubkeyAcceptedAlgorithms +ssh-rsa\n").unwrap();
-        assert_eq!(config.hosts[0].pubkey_accepted_key_types.as_deref(), Some("+ssh-rsa"));
+        assert_eq!(
+            config.hosts[0].pubkey_accepted_key_types.as_deref(),
+            Some("+ssh-rsa")
+        );
         assert!(config.hosts[0].extra_options.is_empty());
+    }
+
+    #[test]
+    fn parses_key_equals_value_and_quoted_paths() {
+        let config = parse_ssh_config(
+            "Host=prod\n  HostName=10.0.0.1\n  Port = 2222\n  IdentityFile \"/Users/John Doe/.ssh/id_ed25519\"\n  IdentityFile ~/.ssh/backup_key\n  ProxyCommand ssh  -W %h:%p bastion\n",
+        )
+        .unwrap();
+        assert_eq!(config.hosts.len(), 1);
+        let host = &config.hosts[0];
+        assert_eq!(host.host, "prod");
+        assert_eq!(host.hostname.as_deref(), Some("10.0.0.1"));
+        assert_eq!(host.port, Some(2222));
+        assert_eq!(
+            host.identity_file.as_deref().and_then(|p| p.to_str()),
+            Some("/Users/John Doe/.ssh/id_ed25519")
+        );
+        assert_eq!(host.extra_identity_files.len(), 1);
+        assert_eq!(
+            host.proxy_command.as_deref(),
+            Some("ssh  -W %h:%p bastion")
+        );
+    }
+
+    #[test]
+    fn preserves_include_and_match_blocks() {
+        let input = "Include config.d/*\n\nHost web\n  HostName web.internal\n\nMatch host *.corp user admin\n  ForwardAgent yes\n\nHost db\n  HostName db.internal\n";
+        let config = parse_ssh_config(input).unwrap();
+        assert_eq!(config.includes, vec!["config.d/*"]);
+        assert_eq!(config.hosts.len(), 2);
+        assert_eq!(config.hosts[0].host, "web");
+        assert!(config.hosts[0].extra_options.is_empty());
+        assert_eq!(config.hosts[1].host, "db");
+        assert_eq!(config.preserved_blocks.len(), 1);
+        assert!(config.preserved_blocks[0].contains("Match host *.corp user admin"));
+        assert!(config.preserved_blocks[0].contains("ForwardAgent yes"));
     }
 }
