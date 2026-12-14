@@ -46,6 +46,12 @@ function ConfigField({
     setSaving(true)
     try {
       await onSave(next)
+      // Password/secret fields pass value={null} so they don't re-sync via useEffect; clear draft on success
+      if (value === null && type === 'password') {
+        setDraft('')
+      }
+    } catch {
+      // Error already surfaced by caller
     } finally {
       setSaving(false)
     }

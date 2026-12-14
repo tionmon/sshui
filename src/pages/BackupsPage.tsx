@@ -31,7 +31,7 @@ function BackupsPage() {
   const toast = useToast()
   const { t } = useTranslation()
 
-  const { data: backups, isLoading, isFetching, refetch } = useQuery({
+  const { data: backups, isLoading, isFetching, error, refetch } = useQuery({
     queryKey: ['backups'],
     queryFn: listBackups,
   })
@@ -94,6 +94,20 @@ function BackupsPage() {
       <Alert severity="info" sx={{ mb: 2 }}>
         {t('backups.infoMessage', { limit: settings?.backup_limit || 10 })}
       </Alert>
+
+      {error && (
+        <Alert
+          severity="error"
+          sx={{ mb: 2 }}
+          action={
+            <Button size="small" color="inherit" onClick={() => refetch()}>
+              {t('common.retry')}
+            </Button>
+          }
+        >
+          {t('backups.loadError')}: {errorMessage(error)}
+        </Alert>
+      )}
 
       <Paper variant="outlined" sx={(theme) => ({ boxShadow: `0 1px 2px rgba(0,0,0,.05), ${theme.tokens.edge}`, overflow: 'hidden' })}>
         {isLoading ? (

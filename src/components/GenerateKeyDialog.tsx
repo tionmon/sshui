@@ -77,7 +77,6 @@ function GenerateKeyDialog({ open, onClose, onGenerate }: GenerateKeyDialogProps
               <MenuItem value="Ed25519">{t('generateKeyDialog.keyTypeEd25519')}</MenuItem>
               <MenuItem value="RSA">{t('generateKeyDialog.keyTypeRSA')}</MenuItem>
               <MenuItem value="ECDSA">{t('generateKeyDialog.keyTypeECDSA')}</MenuItem>
-              <MenuItem value="DSA">{t('generateKeyDialog.keyTypeDSA')}</MenuItem>
             </Select>
             <FormHelperText>
               {t('generateKeyDialog.keyTypeHelper')}

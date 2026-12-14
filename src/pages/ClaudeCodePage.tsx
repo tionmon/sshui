@@ -44,8 +44,12 @@ function RuleList({
   const add = async () => {
     const rule = draft.trim()
     if (!rule || rules.includes(rule)) return
-    await onChange([...rules, rule])
-    setDraft('')
+    try {
+      await onChange([...rules, rule])
+      setDraft('')
+    } catch {
+      // Error already toasted by parent; keep draft so user can fix it
+    }
   }
   return (
     <Box sx={{ px: 2.5, py: 2 }}>
@@ -114,6 +118,7 @@ function ClaudeCodePage() {
       queryClient.invalidateQueries({ queryKey: ['agentProfiles', 'claude'] })
     } catch (e) {
       toast(`${t('devtools.failed')}: ${errorMessage(e)}`, 'error')
+      throw e
     }
   }
 
@@ -254,9 +259,13 @@ function ClaudeCodePage() {
                       variant="contained"
                       disabled={!nameValid || !newValue.trim()}
                       onClick={async () => {
-                        await set(['env', newName.trim()], newValue.trim())
-                        setNewName('')
-                        setNewValue('')
+                        try {
+                          await set(['env', newName.trim()], newValue.trim())
+                          setNewName('')
+                          setNewValue('')
+                        } catch {
+                          // Error already toasted
+                        }
                       }}
                     >
                       {t('devtools.add')}
@@ -269,7 +278,15 @@ function ClaudeCodePage() {
           )}
 
           {tab === 'instructions' && <InstructionFilesEditor agent="claude" />}
-          {tab === 'config' && <RawConfigEditor agent="claude" onSaved={reload} />}
+          {tab === 'config' && (
+            <RawConfigEditor
+              agent="claude"
+              onSaved={() => {
+                reload()
+                queryClient.invalidateQueries({ queryKey: ['agentProfiles', 'claude'] })
+              }}
+            />
+          )}
         </>
       )}
     </DevToolPage>

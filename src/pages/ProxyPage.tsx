@@ -222,6 +222,9 @@ function ProxyPage() {
     } finally {
       setApplying(null)
       reload()
+      for (const key of [['npmInfo'], ['pipInfo'], ['rustInfo'], ['claudeInfo'], ['githubStatus'], ['envState']]) {
+        queryClient.invalidateQueries({ queryKey: key })
+      }
     }
   }
 

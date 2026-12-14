@@ -28,7 +28,7 @@ function PageHeader({ title, description, meta, actions }: PageHeaderProps) {
           {meta}
         </Box>
         {description && (
-          <Typography variant="body2" color="text.secondary" sx={{ mt: 0.5 }}>
+          <Typography variant="body2" component="div" color="text.secondary" sx={{ mt: 0.5 }}>
             {description}
           </Typography>
         )}

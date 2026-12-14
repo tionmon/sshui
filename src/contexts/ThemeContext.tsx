@@ -1,4 +1,4 @@
-import { createContext, useContext, useState, useEffect, useMemo, ReactNode } from 'react'
+import { createContext, useCallback, useContext, useState, useEffect, useMemo, ReactNode } from 'react'
 import { ThemeProvider } from '@mui/material/styles'
 import { buildTheme } from '../theme'
 import { PaletteMode } from '@mui/material'
@@ -29,7 +29,7 @@ interface ThemeContextProviderProps {
 export const ThemeContextProvider = ({ children }: ThemeContextProviderProps) => {
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
     const saved = localStorage.getItem('themeMode')
-    return (saved as ThemeMode) || 'system'
+    return saved === 'light' || saved === 'dark' || saved === 'system' ? saved : 'system'
   })
 
   const [mode, setMode] = useState<PaletteMode>(() => {
@@ -57,17 +57,15 @@ export const ThemeContextProvider = ({ children }: ThemeContextProviderProps) =>
     }
   }, [themeMode])
 
-  const toggleTheme = () => {
-    if (themeMode === 'system') {
-      setThemeMode('light')
-    } else if (themeMode === 'light') {
-      setThemeMode('dark')
-    } else {
-      setThemeMode('system')
-    }
-  }
+  const toggleTheme = useCallback(() => {
+    setThemeMode((prev) => (prev === 'system' ? 'light' : prev === 'light' ? 'dark' : 'system'))
+  }, [])
 
   const theme = useMemo(() => buildTheme(mode), [mode])
+  const value = useMemo(
+    () => ({ mode, themeMode, setThemeMode, toggleTheme }),
+    [mode, themeMode, toggleTheme],
+  )
 
   useEffect(() => {
     const root = document.documentElement
@@ -76,7 +74,7 @@ export const ThemeContextProvider = ({ children }: ThemeContextProviderProps) =>
   }, [mode])
 
   return (
-    <ThemeContext.Provider value={{ mode, themeMode, setThemeMode, toggleTheme }}>
+    <ThemeContext.Provider value={value}>
       <ThemeProvider theme={theme}>
         {children}
       </ThemeProvider>

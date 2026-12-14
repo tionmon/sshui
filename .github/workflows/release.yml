@@ -53,7 +53,7 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
 
       - name: Install frontend dependencies
-        run: pnpm install --no-frozen-lockfile
+        run: pnpm install --frozen-lockfile
 
       - uses: tauri-apps/tauri-action@v0
         id: tauri-build
@@ -87,8 +87,14 @@ jobs:
           elif [[ "${{ matrix.platform }}" == "windows-latest" ]]; then
             cd target/${{ matrix.target }}/release/bundle/msi
             for file in *.msi; do
-              sha256sum "$file" > "${file}-sha256sum.txt"
+              [ -e "$file" ] && sha256sum "$file" > "${file}-sha256sum.txt"
             done
+            if [ -d ../nsis ]; then
+              cd ../nsis
+              for file in *.exe; do
+                [ -e "$file" ] && sha256sum "$file" > "${file}-sha256sum.txt"
+              done
+            fi
           fi
 
       - name: Upload checksums to release

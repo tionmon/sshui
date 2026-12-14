@@ -136,7 +136,15 @@ function CodexPage() {
           )}
 
           {tab === 'instructions' && <InstructionFilesEditor agent="codex" />}
-          {tab === 'config' && <RawConfigEditor agent="codex" onSaved={reload} />}
+          {tab === 'config' && (
+            <RawConfigEditor
+              agent="codex"
+              onSaved={() => {
+                reload()
+                queryClient.invalidateQueries({ queryKey: ['agentProfiles', 'codex'] })
+              }}
+            />
+          )}
         </>
       )}
     </DevToolPage>

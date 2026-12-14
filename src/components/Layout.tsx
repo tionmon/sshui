@@ -1,4 +1,4 @@
-import { Box, IconButton, List, ListItemButton, ListItemIcon, ListItemText, Tooltip, Typography } from '@mui/material'
+import { Box, CircularProgress, IconButton, List, ListItemButton, ListItemIcon, ListItemText, Tooltip, Typography } from '@mui/material'
 import {
   DnsOutlined,
   VpnKeyOutlined,
@@ -23,31 +23,32 @@ import {
   AutoAwesomeOutlined,
   HubOutlined,
 } from '@mui/icons-material'
-import { Routes, Route, useNavigate, useLocation } from 'react-router-dom'
+import { Routes, Route, Navigate, useNavigate, useLocation } from 'react-router-dom'
 import { useTranslation } from 'react-i18next'
-import { ReactNode } from 'react'
+import { lazy, Suspense, type ReactNode } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { loadSettings } from '../api/tauri'
 import { useThemeMode } from '../contexts/ThemeContext'
-import HostsPage from '../pages/HostsPage'
-import KeysPage from '../pages/KeysPage'
-import BackupsPage from '../pages/BackupsPage'
-import SettingsPage from '../pages/SettingsPage'
-import ConfigEditorPage from '../pages/ConfigEditorPage'
-import HostsFilePage from '../pages/HostsFilePage'
-import GithubPage from '../pages/GithubPage'
-import NpmPage from '../pages/NpmPage'
-import DockerPage from '../pages/DockerPage'
-import PipPage from '../pages/PipPage'
-import ProxyPage from '../pages/ProxyPage'
-import EnvPage from '../pages/EnvPage'
-import RustPage from '../pages/RustPage'
-import GoPage from '../pages/GoPage'
-import WslPage from '../pages/WslPage'
-import CodexPage from '../pages/CodexPage'
-import ClaudeCodePage from '../pages/ClaudeCodePage'
-import SingboxPage from '../pages/SingboxPage'
 import { IS_WINDOWS } from '../lib/devtools'
+
+const HostsPage = lazy(() => import('../pages/HostsPage'))
+const KeysPage = lazy(() => import('../pages/KeysPage'))
+const BackupsPage = lazy(() => import('../pages/BackupsPage'))
+const SettingsPage = lazy(() => import('../pages/SettingsPage'))
+const ConfigEditorPage = lazy(() => import('../pages/ConfigEditorPage'))
+const HostsFilePage = lazy(() => import('../pages/HostsFilePage'))
+const GithubPage = lazy(() => import('../pages/GithubPage'))
+const NpmPage = lazy(() => import('../pages/NpmPage'))
+const DockerPage = lazy(() => import('../pages/DockerPage'))
+const PipPage = lazy(() => import('../pages/PipPage'))
+const ProxyPage = lazy(() => import('../pages/ProxyPage'))
+const EnvPage = lazy(() => import('../pages/EnvPage'))
+const RustPage = lazy(() => import('../pages/RustPage'))
+const GoPage = lazy(() => import('../pages/GoPage'))
+const WslPage = lazy(() => import('../pages/WslPage'))
+const CodexPage = lazy(() => import('../pages/CodexPage'))
+const ClaudeCodePage = lazy(() => import('../pages/ClaudeCodePage'))
+const SingboxPage = lazy(() => import('../pages/SingboxPage'))
 
 const sidebarWidth = 232
 
@@ -97,6 +98,14 @@ function GroupLabel({ children, sx }: { children: ReactNode; sx?: object }) {
     >
       {children}
     </Typography>
+  )
+}
+
+function PageFallback() {
+  return (
+    <Box sx={{ display: 'flex', justifyContent: 'center', alignItems: 'center', minHeight: 240 }}>
+      <CircularProgress size={22} />
+    </Box>
   )
 }
 
@@ -234,26 +243,29 @@ function Layout() {
 
       <Box component="main" sx={{ flexGrow: 1, minWidth: 0, overflow: 'auto' }}>
         <Box sx={{ maxWidth: 1120, mx: 'auto', px: 4, py: 3.5 }}>
-          <Routes>
-            <Route path="/" element={<HostsPage />} />
-            <Route path="/keys" element={<KeysPage />} />
-            <Route path="/editor" element={<ConfigEditorPage />} />
-            <Route path="/hosts-file" element={<HostsFilePage />} />
-            <Route path="/github" element={<GithubPage />} />
-            <Route path="/npm" element={<NpmPage />} />
-            <Route path="/docker" element={<DockerPage />} />
-            <Route path="/pip" element={<PipPage />} />
-            <Route path="/rust" element={<RustPage />} />
-            <Route path="/go" element={<GoPage />} />
-            <Route path="/proxy" element={<ProxyPage />} />
-            <Route path="/env" element={<EnvPage />} />
-            <Route path="/wsl" element={<WslPage />} />
-            <Route path="/singbox" element={<SingboxPage />} />
-            <Route path="/codex" element={<CodexPage />} />
-            <Route path="/claude" element={<ClaudeCodePage />} />
-            <Route path="/backups" element={<BackupsPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
-          </Routes>
+          <Suspense fallback={<PageFallback />}>
+            <Routes>
+              <Route path="/" element={<HostsPage />} />
+              <Route path="/keys" element={<KeysPage />} />
+              <Route path="/editor" element={<ConfigEditorPage />} />
+              <Route path="/hosts-file" element={<HostsFilePage />} />
+              <Route path="/github" element={<GithubPage />} />
+              <Route path="/npm" element={<NpmPage />} />
+              <Route path="/docker" element={<DockerPage />} />
+              <Route path="/pip" element={<PipPage />} />
+              <Route path="/rust" element={<RustPage />} />
+              <Route path="/go" element={<GoPage />} />
+              <Route path="/proxy" element={<ProxyPage />} />
+              <Route path="/env" element={<EnvPage />} />
+              <Route path="/wsl" element={<WslPage />} />
+              <Route path="/singbox" element={<SingboxPage />} />
+              <Route path="/codex" element={<CodexPage />} />
+              <Route path="/claude" element={<ClaudeCodePage />} />
+              <Route path="/backups" element={<BackupsPage />} />
+              <Route path="/settings" element={<SettingsPage />} />
+              <Route path="*" element={<Navigate to="/" replace />} />
+            </Routes>
+          </Suspense>
         </Box>
       </Box>
     </Box>

@@ -68,16 +68,8 @@ export const addHost = (entry: HostEntry): Promise<void> =>
 export const updateHost = (name: string, entry: HostEntry): Promise<void> =>
   invoke('update_host', { name, entry })
 
-export const deleteHost = async (name: string): Promise<void> => {
-  console.log('[tauri.ts deleteHost] 🔥 Invoking delete_host command with:', name)
-  try {
-    await invoke('delete_host', { name })
-    console.log('[tauri.ts deleteHost] 🔥 Command succeeded')
-  } catch (error) {
-    console.error('[tauri.ts deleteHost] 🔥 Command failed with error:', error)
-    throw error
-  }
-}
+export const deleteHost = (name: string): Promise<void> =>
+  invoke('delete_host', { name })
 
 export const searchHosts = (query: string): Promise<HostEntry[]> =>
   invoke('search_hosts', { query })
@@ -111,16 +103,8 @@ export const listBackups = (): Promise<BackupInfo[]> =>
 export const restoreBackup = (backupId: number): Promise<void> =>
   invoke('restore_backup', { backupId })
 
-export const deleteBackup = async (backupId: number): Promise<void> => {
-  console.log('[tauri.ts deleteBackup] 🔥 Invoking delete_backup command with:', backupId)
-  try {
-    await invoke('delete_backup', { backupId })
-    console.log('[tauri.ts deleteBackup] 🔥 Command succeeded')
-  } catch (error) {
-    console.error('[tauri.ts deleteBackup] 🔥 Command failed with error:', error)
-    throw error
-  }
-}
+export const deleteBackup = (backupId: number): Promise<void> =>
+  invoke('delete_backup', { backupId })
 
 // System operations
 export const openConfigDir = (): Promise<void> =>

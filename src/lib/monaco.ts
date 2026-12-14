@@ -1,5 +1,21 @@
-import type { BeforeMount } from '@monaco-editor/react'
+import { loader, type BeforeMount } from '@monaco-editor/react'
+import * as monaco from 'monaco-editor/esm/vs/editor/editor.api.js'
+import 'monaco-editor/esm/vs/editor/edcore.main.js'
+import 'monaco-editor/esm/vs/language/json/monaco.contribution.js'
+import 'monaco-editor/esm/vs/basic-languages/ini/ini.contribution.js'
+import 'monaco-editor/esm/vs/basic-languages/markdown/markdown.contribution.js'
+import editorWorker from 'monaco-editor/esm/vs/editor/editor.worker.js?worker'
+import jsonWorker from 'monaco-editor/esm/vs/language/json/json.worker.js?worker'
 import { darkTokens, lightTokens, FONT_MONO, type Tokens } from '../theme'
+
+// Bundle Monaco locally instead of loading from jsDelivr CDN (works offline and allows strict CSP).
+;(self as unknown as { MonacoEnvironment?: { getWorker: (_: unknown, label: string) => Worker } }).MonacoEnvironment = {
+  getWorker(_: unknown, label: string) {
+    if (label === 'json') return new jsonWorker()
+    return new editorWorker()
+  },
+}
+loader.config({ monaco })
 
 // Monaco wants 6/8-digit hex; flatten our rgba tokens onto the card colour.
 const hex = (n: number) => Math.round(n).toString(16).padStart(2, '0')
@@ -36,23 +52,23 @@ const editorRules = (tk: Tokens) => [
 ]
 
 /** Registers the SSHUI editor themes and the `hosts` language. Safe to call on every mount. */
-export const setupMonaco: BeforeMount = (monaco) => {
-  monaco.editor.defineTheme('sshui-light', {
+export const setupMonaco: BeforeMount = (m) => {
+  m.editor.defineTheme('sshui-light', {
     base: 'vs',
     inherit: true,
     rules: editorRules(lightTokens),
     colors: editorColors(lightTokens),
   })
-  monaco.editor.defineTheme('sshui-dark', {
+  m.editor.defineTheme('sshui-dark', {
     base: 'vs-dark',
     inherit: true,
     rules: editorRules(darkTokens),
     colors: editorColors(darkTokens),
   })
 
-  if (!monaco.languages.getLanguages().some((l: { id: string }) => l.id === 'hosts')) {
-    monaco.languages.register({ id: 'hosts' })
-    monaco.languages.setMonarchTokensProvider('hosts', {
+  if (!m.languages.getLanguages().some((l: { id: string }) => l.id === 'hosts')) {
+    m.languages.register({ id: 'hosts' })
+    m.languages.setMonarchTokensProvider('hosts', {
       tokenizer: {
         root: [
           [/#.*$/, 'comment'],
@@ -61,7 +77,7 @@ export const setupMonaco: BeforeMount = (monaco) => {
         ],
       },
     })
-    monaco.languages.setLanguageConfiguration('hosts', { comments: { lineComment: '#' } })
+    m.languages.setLanguageConfiguration('hosts', { comments: { lineComment: '#' } })
   }
 }
 

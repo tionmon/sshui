@@ -1,4 +1,4 @@
-import { createContext, useCallback, useContext, useState, ReactNode } from 'react'
+import { createContext, useCallback, useContext, useRef, useState, ReactNode } from 'react'
 import { Box, Snackbar, SnackbarContent } from '@mui/material'
 import { CheckCircleOutline, ErrorOutline, InfoOutlined, WarningAmber } from '@mui/icons-material'
 import { useTheme } from '@mui/material/styles'
@@ -36,10 +36,12 @@ const icons = {
 export const ToastProvider = ({ children }: { children: ReactNode }) => {
   const [toast, setToast] = useState<Toast | null>(null)
   const [open, setOpen] = useState(false)
+  const seqRef = useRef(0)
   const { tokens } = useTheme()
 
   const show = useCallback<ToastFn>((message, kind = 'success') => {
-    setToast({ id: Date.now(), kind, message })
+    seqRef.current += 1
+    setToast({ id: seqRef.current, kind, message })
     setOpen(true)
   }, [])
 

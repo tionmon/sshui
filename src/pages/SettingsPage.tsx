@@ -13,24 +13,40 @@ import { useDevTools, IS_WINDOWS } from '../lib/devtools'
 import type { DevTools } from '../api/tauri'
 import { openConfigDir, loadSettings, saveSettings, type AppSettings } from '../api/tauri'
 
+const DEFAULT_SETTINGS: AppSettings = {
+  auto_backup: true,
+  backup_limit: 10,
+  confirm_delete: true,
+  show_github: true,
+  show_proxy: true,
+  show_npm: false,
+  show_docker: false,
+  show_pip: false,
+  show_rust: false,
+  show_go: false,
+  show_env: false,
+  show_wsl: false,
+  show_codex: false,
+  show_claude: false,
+  show_singbox: false,
+}
+
+type DevPageKey =
+  | 'show_npm'
+  | 'show_docker'
+  | 'show_pip'
+  | 'show_rust'
+  | 'show_go'
+  | 'show_env'
+  | 'show_wsl'
+  | 'show_codex'
+  | 'show_claude'
+  | 'show_singbox'
+
 function SettingsPage() {
-  const [autoBackup, setAutoBackup] = useState(true)
-  const [backupLimit, setBackupLimit] = useState(10)
-  const [confirmDelete, setConfirmDelete] = useState(true)
-  const [showGithub, setShowGithub] = useState(true)
-  const [devPages, setDevPages] = useState({
-    show_npm: false,
-    show_docker: false,
-    show_pip: false,
-    show_rust: false,
-    show_go: false,
-    show_env: false,
-    show_wsl: false,
-    show_codex: false,
-    show_claude: false,
-    show_singbox: false,
-  })
-  const [showProxy, setShowProxy] = useState(true)
+  const { data: settingsData } = useQuery({ queryKey: ['settings'], queryFn: loadSettings })
+  const settings: AppSettings = { ...DEFAULT_SETTINGS, ...settingsData }
+  const [backupLimitInput, setBackupLimitInput] = useState(String(settings.backup_limit))
   const { data: devTools } = useDevTools()
   const queryClient = useQueryClient()
   const { themeMode, setThemeMode } = useThemeMode()
@@ -40,47 +56,34 @@ function SettingsPage() {
   const { data: version } = useQuery({ queryKey: ['appVersion'], queryFn: getVersion, staleTime: Infinity })
 
   useEffect(() => {
-    loadSettings()
-      .then((settings) => {
-        setAutoBackup(settings.auto_backup)
-        setBackupLimit(settings.backup_limit)
-        setConfirmDelete(settings.confirm_delete)
-        setShowGithub(settings.show_github ?? true)
-        setShowProxy(settings.show_proxy ?? true)
-        setDevPages({
-          show_npm: !!settings.show_npm,
-          show_docker: !!settings.show_docker,
-          show_pip: !!settings.show_pip,
-          show_rust: !!settings.show_rust,
-          show_go: !!settings.show_go,
-          show_env: !!settings.show_env,
-          show_wsl: !!settings.show_wsl,
-          show_codex: !!settings.show_codex,
-          show_claude: !!settings.show_claude,
-          show_singbox: !!settings.show_singbox,
-        })
-      })
-      .catch((error) => {
-        console.error('Failed to load settings:', error)
-      })
-  }, [])
+    if (settingsData?.backup_limit !== undefined) {
+      setBackupLimitInput(String(settingsData.backup_limit))
+    }
+  }, [settingsData?.backup_limit])
 
   const handleSaveSettings = async (updates: Partial<AppSettings>) => {
-    const newSettings: AppSettings = {
-      auto_backup: autoBackup,
-      backup_limit: backupLimit,
-      confirm_delete: confirmDelete,
-      show_github: showGithub,
-      show_proxy: showProxy,
-      ...devPages,
+    const latest = queryClient.getQueryData<AppSettings>(['settings']) ?? settings
+    const next: AppSettings = {
+      ...DEFAULT_SETTINGS,
+      ...latest,
       ...updates,
     }
-
+    // Optimistically update cache so rapid toggles never overwrite each other
+    queryClient.setQueryData(['settings'], next)
     try {
-      await saveSettings(newSettings)
-      queryClient.setQueryData(['settings'], newSettings)
+      await saveSettings(next)
     } catch (error) {
+      queryClient.setQueryData(['settings'], latest)
       toast(`${t('settings.saveFailed')}: ${errorMessage(error)}`, 'error')
+    }
+  }
+
+  const commitBackupLimit = () => {
+    const parsed = parseInt(backupLimitInput, 10)
+    const clamped = Number.isFinite(parsed) ? Math.min(50, Math.max(1, parsed)) : settings.backup_limit
+    setBackupLimitInput(String(clamped))
+    if (clamped !== settings.backup_limit) {
+      handleSaveSettings({ backup_limit: clamped })
     }
   }
 
@@ -91,6 +94,9 @@ function SettingsPage() {
       toast(`${t('settings.openDirFailed')}: ${errorMessage(error)}`, 'error')
     }
   }
+
+  const resolvedLanguage =
+    i18n.resolvedLanguage ?? (i18n.language?.toLowerCase().startsWith('zh') ? 'zh-CN' : 'en-US')
 
   return (
     <Box sx={{ maxWidth: 760 }}>
@@ -127,7 +133,7 @@ function SettingsPage() {
           control={
             <ToggleButtonGroup
               exclusive
-              value={i18n.language}
+              value={resolvedLanguage}
               onChange={(_, value) => value && i18n.changeLanguage(value)}
             >
               <ToggleButton value="zh-CN">{t('settings.languageChinese')}</ToggleButton>
@@ -143,12 +149,8 @@ function SettingsPage() {
           description={t('settings.autoBackupHelp')}
           control={
             <Switch
-              checked={autoBackup}
-              onChange={(e) => {
-                const newValue = e.target.checked
-                setAutoBackup(newValue)
-                handleSaveSettings({ auto_backup: newValue })
-              }}
+              checked={settings.auto_backup}
+              onChange={(e) => handleSaveSettings({ auto_backup: e.target.checked })}
             />
           }
         />
@@ -158,9 +160,10 @@ function SettingsPage() {
           control={
             <TextField
               type="number"
-              value={backupLimit}
-              onChange={(e) => setBackupLimit(parseInt(e.target.value))}
-              onBlur={() => handleSaveSettings({ backup_limit: backupLimit })}
+              value={backupLimitInput}
+              onChange={(e) => setBackupLimitInput(e.target.value)}
+              onBlur={commitBackupLimit}
+              onKeyDown={(e) => e.key === 'Enter' && commitBackupLimit()}
               inputProps={{ min: 1, max: 50 }}
               sx={{ width: 88 }}
             />
@@ -174,12 +177,8 @@ function SettingsPage() {
           description={t('settings.confirmDeleteHelp')}
           control={
             <Switch
-              checked={confirmDelete}
-              onChange={(e) => {
-                const newValue = e.target.checked
-                setConfirmDelete(newValue)
-                handleSaveSettings({ confirm_delete: newValue })
-              }}
+              checked={settings.confirm_delete}
+              onChange={(e) => handleSaveSettings({ confirm_delete: e.target.checked })}
             />
           }
         />
@@ -191,12 +190,8 @@ function SettingsPage() {
           description={t('settings.showGithubHelp')}
           control={
             <Switch
-              checked={showGithub}
-              onChange={(e) => {
-                const newValue = e.target.checked
-                setShowGithub(newValue)
-                handleSaveSettings({ show_github: newValue })
-              }}
+              checked={settings.show_github ?? true}
+              onChange={(e) => handleSaveSettings({ show_github: e.target.checked })}
             />
           }
         />
@@ -205,11 +200,8 @@ function SettingsPage() {
           description={t('settings.showProxyHelp')}
           control={
             <Switch
-              checked={showProxy}
-              onChange={(e) => {
-                setShowProxy(e.target.checked)
-                handleSaveSettings({ show_proxy: e.target.checked })
-              }}
+              checked={settings.show_proxy ?? true}
+              onChange={(e) => handleSaveSettings({ show_proxy: e.target.checked })}
             />
           }
         />
@@ -225,7 +217,7 @@ function SettingsPage() {
             ['show_go', 'go', 'Go', false],
             ['show_codex', 'codex', 'Codex CLI', false],
             ['show_claude', 'claude', 'Claude Code', false],
-          ] as [keyof typeof devPages, keyof DevTools | null, string, boolean][]
+          ] as [DevPageKey, keyof DevTools | null, string, boolean][]
         )
           .filter(([, , , windowsOnly]) => IS_WINDOWS || !windowsOnly)
           .map(([key, tool, name]) => {
@@ -247,12 +239,8 @@ function SettingsPage() {
                 description={t(`settings.${key}Help`)}
                 control={
                   <Switch
-                    checked={devPages[key]}
-                    onChange={(e) => {
-                      const next = { ...devPages, [key]: e.target.checked }
-                      setDevPages(next)
-                      handleSaveSettings(next)
-                    }}
+                    checked={!!settings[key]}
+                    onChange={(e) => handleSaveSettings({ [key]: e.target.checked })}
                   />
                 }
               />

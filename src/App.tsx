@@ -1,9 +1,10 @@
 import { CssBaseline } from '@mui/material'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { BrowserRouter } from 'react-router-dom'
+import { HashRouter } from 'react-router-dom'
 import { isTauri } from '@tauri-apps/api/core'
 import { ThemeContextProvider } from './contexts/ThemeContext'
 import { ToastProvider } from './contexts/ToastContext'
+import ErrorBoundary from './components/ErrorBoundary'
 import Layout from './components/Layout'
 import BrowserNotice from './components/BrowserNotice'
 
@@ -22,13 +23,15 @@ function App() {
       <ThemeContextProvider>
         <CssBaseline />
         <ToastProvider>
-          {isTauri() ? (
-            <BrowserRouter>
-              <Layout />
-            </BrowserRouter>
-          ) : (
-            <BrowserNotice />
-          )}
+          <ErrorBoundary>
+            {isTauri() ? (
+              <HashRouter>
+                <Layout />
+              </HashRouter>
+            ) : (
+              <BrowserNotice />
+            )}
+          </ErrorBoundary>
         </ToastProvider>
       </ThemeContextProvider>
     </QueryClientProvider>

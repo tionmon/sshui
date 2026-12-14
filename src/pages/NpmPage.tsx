@@ -40,6 +40,7 @@ function NpmPage() {
       await reload()
     } catch (e) {
       toast(`${t('devtools.failed')}: ${errorMessage(e)}`, 'error')
+      throw e
     }
   }
 
@@ -123,9 +124,13 @@ function NpmPage() {
   const scopeName = scope.trim().startsWith('@') ? scope.trim() : `@${scope.trim()}`
   const scopeValid = /^@[a-z0-9-_.]+$/i.test(scopeName) && /^https?:\/\/\S+$/.test(scopeUrl.trim())
   const addScope = async () => {
-    await save(`${scopeName}:registry`)(scopeUrl.trim())
-    setScope('')
-    setScopeUrl('')
+    try {
+      await save(`${scopeName}:registry`)(scopeUrl.trim())
+      setScope('')
+      setScopeUrl('')
+    } catch {
+      // Error already toasted; keep draft
+    }
   }
 
   return (

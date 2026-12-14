@@ -504,7 +504,7 @@ function HostsFilePage() {
               </Box>
             ) : (
               <Editor
-                key={selected}
+                path={`hosts-scheme://${selected}`}
                 height="100%"
                 language="hosts"
                 theme={editorTheme(mode)}

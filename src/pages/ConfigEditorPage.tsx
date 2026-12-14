@@ -1,7 +1,7 @@
 import { Alert, Box, Button, Chip, Paper, Skeleton } from '@mui/material'
 import { Save, Undo } from '@mui/icons-material'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { useState, useEffect } from 'react'
+import { useState, useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import Editor from '@monaco-editor/react'
 import { useThemeMode } from '../contexts/ThemeContext'
@@ -11,8 +11,8 @@ import { setupMonaco, editorTheme, editorOptions } from '../lib/monaco'
 import { loadSshConfig, serializeSshConfig, parseSshConfig, saveSshConfig } from '../api/tauri'
 
 function ConfigEditorPage() {
+  const [savedContent, setSavedContent] = useState('')
   const [content, setContent] = useState('')
-  const [hasChanges, setHasChanges] = useState(false)
   const [parseError, setParseError] = useState<string | null>(null)
   const queryClient = useQueryClient()
   const toast = useToast()
@@ -27,6 +27,7 @@ function ConfigEditorPage() {
   const serializeMutation = useMutation({
     mutationFn: serializeSshConfig,
     onSuccess: (text) => {
+      setSavedContent(text)
       setContent(text)
     },
   })
@@ -35,11 +36,12 @@ function ConfigEditorPage() {
     mutationFn: async (text: string) => {
       const parsed = await parseSshConfig(text)
       await saveSshConfig(parsed)
+      return text
     },
-    onSuccess: () => {
+    onSuccess: (text) => {
+      setSavedContent(text)
       queryClient.invalidateQueries({ queryKey: ['sshConfig'] })
       queryClient.invalidateQueries({ queryKey: ['backups'] })
-      setHasChanges(false)
       setParseError(null)
       toast(t('config.saved'))
     },
@@ -52,21 +54,27 @@ function ConfigEditorPage() {
     if (config) {
       serializeMutation.mutate(config)
     }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config])
 
+  const hasChanges = content !== savedContent
+
   const handleSave = () => {
+    if (!hasChanges || saveMutation.isPending) return
     saveMutation.mutate(content)
   }
 
-  const handleRefresh = () => {
-    queryClient.invalidateQueries({ queryKey: ['sshConfig'] })
-    setHasChanges(false)
+  const saveRef = useRef(handleSave)
+  saveRef.current = handleSave
+
+  const handleReset = () => {
+    setContent(savedContent)
     setParseError(null)
+    queryClient.invalidateQueries({ queryKey: ['sshConfig'] })
   }
 
   const handleEditorChange = (value: string | undefined) => {
     setContent(value || '')
-    setHasChanges(true)
     setParseError(null)
   }
 
@@ -78,7 +86,7 @@ function ConfigEditorPage() {
         meta={hasChanges && <Chip label={t('config.unsaved')} color="warning" />}
         actions={
           <>
-            <Button startIcon={<Undo />} onClick={handleRefresh} disabled={!hasChanges}>
+            <Button startIcon={<Undo />} onClick={handleReset} disabled={!hasChanges}>
               {t('config.reset')}
             </Button>
             <Button
@@ -128,6 +136,9 @@ function ConfigEditorPage() {
             defaultLanguage="ini"
             theme={editorTheme(mode)}
             beforeMount={setupMonaco}
+            onMount={(editor, monaco) => {
+              editor.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyS, () => saveRef.current())
+            }}
             value={content}
             onChange={handleEditorChange}
             options={editorOptions}

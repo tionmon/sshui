@@ -252,6 +252,7 @@ function DockerPage() {
                 component="form"
                 onSubmit={(e) => {
                   e.preventDefault()
+                  if (!username.trim() || !password || loggingIn) return
                   submitLogin()
                 }}
                 sx={{ display: 'flex', flexDirection: 'column', gap: 2.25, mt: 1 }}

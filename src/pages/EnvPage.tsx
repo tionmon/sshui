@@ -255,15 +255,25 @@ function PathEditor({ entries, systemEntries, onSaved }: { entries: PathEntry[];
             {draft.findIndex((d) => d.toLowerCase() === value.toLowerCase()) !== i && (
               <Chip label={t('env.duplicate')} color="warning" />
             )}
-            <IconButton size="small" onClick={() => move(i, -1)} disabled={i === 0}>
-              <ArrowUpward />
-            </IconButton>
-            <IconButton size="small" onClick={() => move(i, 1)} disabled={i === draft.length - 1}>
-              <ArrowDownward />
-            </IconButton>
-            <IconButton size="small" color="error" onClick={() => setDraft(draft.filter((_, j) => j !== i))}>
-              <DeleteOutline />
-            </IconButton>
+            <Tooltip title={t('common.moveUp')}>
+              <span>
+                <IconButton size="small" aria-label={t('common.moveUp')} onClick={() => move(i, -1)} disabled={i === 0}>
+                  <ArrowUpward />
+                </IconButton>
+              </span>
+            </Tooltip>
+            <Tooltip title={t('common.moveDown')}>
+              <span>
+                <IconButton size="small" aria-label={t('common.moveDown')} onClick={() => move(i, 1)} disabled={i === draft.length - 1}>
+                  <ArrowDownward />
+                </IconButton>
+              </span>
+            </Tooltip>
+            <Tooltip title={t('common.delete')}>
+              <IconButton size="small" color="error" aria-label={t('common.delete')} onClick={() => setDraft(draft.filter((_, j) => j !== i))}>
+                <DeleteOutline />
+              </IconButton>
+            </Tooltip>
           </Box>
         )
       })}

@@ -175,7 +175,7 @@ function InstructionFilesEditor({ agent }: { agent: AgentId }) {
         setSaved(text)
         setDraft(text)
       })
-      .catch((e) => toast(`${t('devtools.failed')}: ${errorMessage(e)}`, 'error'))
+      .catch((e) => !cancelled && toast(`${t('devtools.failed')}: ${errorMessage(e)}`, 'error'))
       .finally(() => !cancelled && setLoadingFile(false))
     return () => {
       cancelled = true
@@ -362,7 +362,7 @@ function InstructionFilesEditor({ agent }: { agent: AgentId }) {
           <Box sx={{ flex: 1, minHeight: 0 }}>
             {loadingFile && !draft ? null : selected ? (
               <Editor
-                key={selected}
+                path={`agent-file://${agent}/${selected}`}
                 height="100%"
                 language="markdown"
                 theme={editorTheme(theme.palette.mode)}

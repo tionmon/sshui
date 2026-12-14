@@ -10,6 +10,28 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  frontend:
+    name: Frontend typecheck and build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4.1.7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Install frontend dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck and build
+        run: pnpm build
+
   test:
     name: Test on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
@@ -23,6 +45,8 @@ jobs:
 
     - name: Install Rust toolchain
       uses: dtolnay/rust-toolchain@stable
+      with:
+        components: clippy
 
     - name: Install dependencies (Ubuntu)
       if: runner.os == 'Linux'
@@ -47,14 +71,13 @@ jobs:
       run: |
         if command -v ssh-keygen &> /dev/null; then
           echo "✓ ssh-keygen found"
-          ssh-keygen -h 2>&1 | head -1 || true
         else
           echo "✗ ssh-keygen not found"
           exit 1
         fi
 
-    - name: Build workspace
-      run: cargo build --workspace --locked --verbose
+    - name: Clippy check
+      run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
     - name: Run all tests
       run: cargo test --workspace --locked --verbose

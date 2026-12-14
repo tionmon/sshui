@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import {
+  Alert,
   Avatar,
   Box,
   Button,
@@ -27,7 +28,7 @@ import {
   Save,
   VerifiedUserOutlined,
 } from '@mui/icons-material'
-import { useEffect, useState, ReactNode } from 'react'
+import { useEffect, useRef, useState, ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { useNavigate } from 'react-router-dom'
 import { listen } from '@tauri-apps/api/event'
@@ -86,11 +87,13 @@ function GithubPage() {
   const queryClient = useQueryClient()
   const fail = (e: unknown) => toast(`${t('github.failed')}: ${errorMessage(e)}`, 'error')
 
-  const { data: status, isLoading, isFetching, refetch } = useQuery({ queryKey: QUERY_KEY, queryFn: githubStatus })
+  const { data: status, isLoading, isFetching, error, refetch } = useQuery({ queryKey: QUERY_KEY, queryFn: githubStatus })
   const reload = () => queryClient.invalidateQueries({ queryKey: QUERY_KEY })
 
   // ── Login ──
   const [login, setLogin] = useState<{ code: string | null } | null>(null)
+  const loginActiveRef = useRef(false)
+  loginActiveRef.current = login !== null
 
   useEffect(() => {
     let disposed = false
@@ -101,6 +104,9 @@ function GithubPage() {
     return () => {
       disposed = true
       unlisten?.()
+      if (loginActiveRef.current) {
+        githubLoginCancel().catch(() => {})
+      }
     }
   }, [])
 
@@ -271,6 +277,20 @@ function GithubPage() {
           </Button>
         }
       />
+
+      {error && (
+        <Alert
+          severity="error"
+          sx={{ mb: 2 }}
+          action={
+            <Button size="small" color="inherit" onClick={() => refetch()}>
+              {t('common.retry')}
+            </Button>
+          }
+        >
+          {t('github.failed')}: {errorMessage(error)}
+        </Alert>
+      )}
 
       {/* Account */}
       <Section
@@ -548,11 +568,11 @@ function GithubPage() {
                 <Button
                   size="small"
                   startIcon={<ContentCopy />}
-                  onClick={() => writeText(login.code!).then(() => toast(t('common.copied')))}
+                  onClick={() => writeText(login.code!).then(() => toast(t('common.copied'))).catch(fail)}
                 >
                   {t('github.copyCode')}
                 </Button>
-                <Button size="small" endIcon={<OpenInNew />} onClick={() => openExternalUrl('https://github.com/login/device')}>
+                <Button size="small" endIcon={<OpenInNew />} onClick={() => openExternalUrl('https://github.com/login/device').catch(fail)}>
                   github.com/login/device
                 </Button>
               </Box>

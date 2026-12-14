@@ -1,5 +1,5 @@
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Box, Button, Chip, IconButton, Paper, Skeleton, Tooltip, Typography } from '@mui/material'
+import { Alert, Box, Button, Chip, IconButton, Paper, Skeleton, Tooltip, Typography } from '@mui/material'
 import {
   Add,
   Refresh,
@@ -42,7 +42,7 @@ function KeysPage() {
   const toast = useToast()
   const { t } = useTranslation()
 
-  const { data: keys, isLoading, isFetching, refetch } = useQuery({
+  const { data: keys, isLoading, isFetching, error, refetch } = useQuery({
     queryKey: ['sshKeys'],
     queryFn: scanSshKeys,
   })
@@ -111,6 +111,20 @@ function KeysPage() {
       />
 
       <GenerateKeyDialog open={dialogOpen} onClose={() => setDialogOpen(false)} onGenerate={handleGenerate} />
+
+      {error && (
+        <Alert
+          severity="error"
+          sx={{ mb: 2 }}
+          action={
+            <Button size="small" color="inherit" onClick={() => refetch()}>
+              {t('common.retry')}
+            </Button>
+          }
+        >
+          {t('keys.loadError')}: {errorMessage(error)}
+        </Alert>
+      )}
 
       <Paper variant="outlined" sx={(theme) => ({ boxShadow: `0 1px 2px rgba(0,0,0,.05), ${theme.tokens.edge}`, overflow: 'hidden' })}>
         {isLoading ? (

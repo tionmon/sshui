@@ -261,6 +261,24 @@ export function buildTheme(mode: PaletteMode): Theme {
             color: '#ffffff',
             '&:hover': { backgroundColor: alpha(t.destructive, 0.9) },
           },
+          containedWarning: {
+            borderColor: t.warning,
+            backgroundColor: t.warning,
+            color: '#ffffff',
+            '&:hover': { backgroundColor: alpha(t.warning, 0.9) },
+          },
+          containedSuccess: {
+            borderColor: t.success,
+            backgroundColor: t.success,
+            color: '#ffffff',
+            '&:hover': { backgroundColor: alpha(t.success, 0.9) },
+          },
+          containedInfo: {
+            borderColor: t.info,
+            backgroundColor: t.info,
+            color: '#ffffff',
+            '&:hover': { backgroundColor: alpha(t.info, 0.9) },
+          },
           outlined: {
             borderColor: t.input,
             backgroundColor: inputBg,
