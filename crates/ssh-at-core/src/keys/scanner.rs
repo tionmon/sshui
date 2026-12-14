@@ -87,7 +87,7 @@ fn should_skip_candidate(path: &Path) -> bool {
         return true;
     };
     let lower = name.to_ascii_lowercase();
-    if lower.starts_with("known_hosts")
+    lower.starts_with("known_hosts")
         || lower.starts_with("authorized_keys")
         || lower == "config"
         || lower.starts_with("config.")
@@ -96,11 +96,6 @@ fn should_skip_candidate(path: &Path) -> bool {
         || lower.ends_with(".tmp")
         || lower.ends_with(".log")
         || lower.ends_with(".json")
-    {
-        return true;
-    }
-
-    false
 }
 
 /// Scan a single key file and extract metadata (synchronous version).
