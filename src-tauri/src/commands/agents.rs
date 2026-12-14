@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 use toml_edit::{value, Document, Item};
 
-use super::devtools::{env_overrides, find_in_path, home, mask, tool_version, write_file};
+use super::devtools::{env_overrides, find_in_path, home, is_secret_name, mask, tool_version, write_file};
 use super::proc::blocking;
 use super::userenv;
 
@@ -51,6 +51,12 @@ pub(super) fn config_path(agent: Agent) -> Result<PathBuf, String> {
     }))
 }
 
+pub(super) fn claude_settings_display() -> String {
+    config_path(Agent::Claude)
+        .map(|p| format!("{} env", p.display()))
+        .unwrap_or_else(|_| "~/.claude/settings.json env".into())
+}
+
 pub fn codex_bin() -> Option<PathBuf> {
     find_in_path(&["codex"])
 }
@@ -79,9 +85,10 @@ pub(super) fn read_text(path: &Path) -> Result<String, String> {
 /// Write a config file, keeping the previous version as `<file>.sshui-bak`.
 pub(super) fn write_with_backup(path: &Path, content: &str) -> Result<(), String> {
     if path.is_file() {
+        let existing = read_text(path)?;
         let mut backup = path.as_os_str().to_owned();
         backup.push(".sshui-bak");
-        fs::copy(path, PathBuf::from(backup)).map_err(|e| format!("Failed to back up {}: {}", path.display(), e))?;
+        write_file(&PathBuf::from(backup), &existing)?;
     }
     write_file(path, content)
 }
@@ -153,11 +160,44 @@ pub struct InstructionFiles {
 }
 
 fn valid_segment(s: &str) -> bool {
-    !s.is_empty()
-        && s.len() <= 120
-        && !s.starts_with('.')
-        && !s.ends_with([' ', '.'])
-        && !s.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    if s.is_empty()
+        || s.len() > 120
+        || s.starts_with('.')
+        || s.ends_with([' ', '.'])
+        || s.chars().any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    {
+        return false;
+    }
+    let stem = s.split('.').next().unwrap_or(s).to_ascii_uppercase();
+    const RESERVED: &[&str] = &[
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
+        "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
+    !RESERVED.contains(&stem.as_str())
+}
+
+/// Ensure a resolved path does not escape `root` via symlinks.
+fn ensure_inside_home(root: &Path, target: &Path) -> Result<(), String> {
+    if !root.exists() {
+        return Ok(());
+    }
+    let canon_root = fs::canonicalize(root).map_err(|e| e.to_string())?;
+    // Check target if it exists, otherwise check its deepest existing ancestor
+    let mut probe = target.to_path_buf();
+    while !probe.exists() {
+        if let Some(parent) = probe.parent() {
+            probe = parent.to_path_buf();
+        } else {
+            break;
+        }
+    }
+    if probe.exists() {
+        let canon = fs::canonicalize(&probe).map_err(|e| e.to_string())?;
+        if !canon.starts_with(&canon_root) {
+            return Err("Path escapes agent directory via symlink".to_string());
+        }
+    }
+    Ok(())
 }
 
 /// Resolve a relative instruction-file path, accepting only the documented locations.
@@ -179,7 +219,10 @@ fn resolve(agent: Agent, rel: &str) -> Result<PathBuf, String> {
     if !ok {
         return Err(invalid());
     }
-    Ok(parts.iter().fold(agent_home(agent)?, |p, s| p.join(s)))
+    let root = agent_home(agent)?;
+    let target = parts.iter().fold(root.clone(), |p, s| p.join(s));
+    ensure_inside_home(&root, &target)?;
+    Ok(target)
 }
 
 fn file_entry(home: &Path, rel: String) -> InstructionFile {
@@ -301,8 +344,8 @@ pub async fn agent_delete_file(agent: String, path: String) -> Result<(), String
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(format!("Failed to delete {}: {}", path, e)),
             _ => {}
         }
-        // A skill is its folder: remove it once SKILL.md is gone and nothing else is left
-        if path.ends_with("/SKILL.md") {
+        // Clean up empty skill or commands/<namespace> folder after deleting its last file
+        if path.ends_with("/SKILL.md") || (path.starts_with("commands/") && path.matches('/').count() == 2) {
             if let Some(dir) = file.parent() {
                 let _ = fs::remove_dir(dir);
             }
@@ -498,8 +541,7 @@ pub struct ClaudeInfo {
 }
 
 fn is_secret(name: &str) -> bool {
-    let upper = name.to_uppercase();
-    ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|s| upper.contains(s))
+    is_secret_name(name)
 }
 
 pub(super) fn read_settings(path: &Path) -> Result<Map<String, Value>, String> {
@@ -591,7 +633,14 @@ fn claude_apply(settings: &mut Map<String, Value>, path: &[String], v: Option<Va
     let p: Vec<&str> = path.iter().map(String::as_str).collect();
     let is_string = |v: &Option<Value>| v.as_ref().is_none_or(Value::is_string);
     let ok = match p.as_slice() {
-        ["model"] | ["permissions", "defaultMode"] => is_string(&v),
+        ["model"] => is_string(&v),
+        ["permissions", "defaultMode"] => v.as_ref().is_none_or(|val| {
+            val.as_str().is_some_and(|s| {
+                let t = s.trim();
+                t.is_empty()
+                    || ["default", "acceptEdits", "plan", "dontAsk", "bypassPermissions"].contains(&t)
+            })
+        }),
         ["env", name] => valid_env_name(name) && is_string(&v),
         ["permissions", "allow" | "deny" | "ask"] => v
             .as_ref()
@@ -601,11 +650,25 @@ fn claude_apply(settings: &mut Map<String, Value>, path: &[String], v: Option<Va
     if !ok {
         return Err(format!("Invalid value for {}", p.join(".")));
     }
-    // Empty strings and lists remove the setting
-    let v = v.filter(|v| match v {
-        Value::String(s) => !s.trim().is_empty(),
-        Value::Array(a) => !a.is_empty(),
-        _ => true,
+    // Trim strings and drop empty entries; empty strings/lists remove the setting
+    let v = v.and_then(|val| match val {
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| Value::String(trimmed.to_string()))
+        }
+        Value::Array(arr) => {
+            let cleaned: Vec<Value> = arr
+                .into_iter()
+                .filter_map(|item| {
+                    item.as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Value::String(s.to_string()))
+                })
+                .collect();
+            (!cleaned.is_empty()).then_some(Value::Array(cleaned))
+        }
+        other => Some(other),
     });
     json_set(settings, &p, v);
     Ok(())

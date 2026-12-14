@@ -5,11 +5,12 @@
 
 use serde::Serialize;
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use super::devtools::{env_overrides, find_in_path, ini_get, ini_read, ini_set, validate_url, write_file};
+use super::devtools::{
+    env_overrides, find_in_path, ini_get, ini_read, ini_set, read_optional_file, validate_url, write_file,
+};
 use super::proc::{blocking, command, run_with_timeout};
 use super::userenv;
 
@@ -51,7 +52,7 @@ pub async fn go_info() -> Result<GoInfo, String> {
     blocking(|| {
         let bin = go_bin().ok_or("Go is not installed")?;
         let path = go_env_path()?;
-        let content = fs::read_to_string(&path).unwrap_or_default();
+        let content = read_optional_file(&path)?;
         let entries = ini_read(&content, None);
         // One spawn for the version and paths
         let mut cmd = command(bin);
@@ -62,6 +63,10 @@ pub async fn go_info() -> Result<GoInfo, String> {
             .and_then(|o| serde_json::from_slice(&o.stdout).ok())
             .unwrap_or_default();
         let field = |k: &str| env.get(k).cloned().filter(|v| !v.is_empty());
+        let mut overrides = env_overrides(&KEYS);
+        if let Some(goenv) = userenv::effective_var("GOENV").filter(|v| v == "off") {
+            overrides.insert("GOENV".to_string(), goenv);
+        }
         Ok(GoInfo {
             version: field("GOVERSION"),
             gopath: field("GOPATH"),
@@ -73,14 +78,18 @@ pub async fn go_info() -> Result<GoInfo, String> {
             gosumdb: ini_get(&entries, "GOSUMDB"),
             goprivate: ini_get(&entries, "GOPRIVATE"),
             gotoolchain: ini_get(&entries, "GOTOOLCHAIN"),
-            env_overrides: env_overrides(&KEYS),
+            env_overrides: overrides,
         })
     })
     .await?
 }
 
 fn validate(key: &str, v: &str) -> Result<(), String> {
-    if v.contains(char::is_whitespace) {
+    if v.chars().any(char::is_control) {
+        return Err(format!("{} contains invalid characters", key));
+    }
+    // GOSUMDB may contain a space in `<name>+<key> <url>`; other Go settings must not
+    if key != "GOSUMDB" && v.contains(char::is_whitespace) {
         return Err(format!("{} must not contain spaces", key));
     }
     match key {
@@ -90,10 +99,22 @@ fn validate(key: &str, v: &str) -> Result<(), String> {
             url => validate_url(url, &["http", "https", "file"]),
         }),
         "GOTOOLCHAIN" => {
-            let base = v.split('+').next().unwrap_or_default();
-            let ok = ["auto", "local", "path"].contains(&v)
-                || (base.starts_with("go1") && v.split('+').skip(1).all(|s| s == "auto" || s == "path"));
-            ok.then_some(()).ok_or_else(|| "Use auto, local, path or a version such as go1.23.4+auto".to_string())
+            if ["auto", "local", "path"].contains(&v) {
+                return Ok(());
+            }
+            let (base, suffix) = match v.split_once('+') {
+                Some((b, s)) => (b, Some(s)),
+                None => (v, None),
+            };
+            let suffix_ok = suffix.is_none_or(|s| s == "auto" || s == "path");
+            let version_ok = base
+                .strip_prefix("go1.")
+                .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '.'));
+            if version_ok && suffix_ok {
+                Ok(())
+            } else {
+                Err("Use auto, local, path or a version such as go1.23.4+auto".to_string())
+            }
         }
         "GOSUMDB" | "GOPRIVATE" => Ok(()),
         _ => Err(format!("Unsupported Go setting \"{}\"", key)),
@@ -112,7 +133,7 @@ pub async fn go_set_env(key: String, value: Option<String>) -> Result<(), String
             validate(&key, v)?;
         }
         let path = go_env_path()?;
-        let content = fs::read_to_string(&path).unwrap_or_default();
+        let content = read_optional_file(&path)?;
         write_file(&path, &ini_set(&content, None, &key, value.as_deref(), "="))
     })
     .await?

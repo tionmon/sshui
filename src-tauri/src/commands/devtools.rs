@@ -55,7 +55,8 @@ fn executable_names(name: &str) -> Vec<String> {
 #[cfg(windows)]
 fn is_store_alias(path: &Path) -> bool {
     // App execution aliases (e.g. the Microsoft Store "python" stub) live here
-    path.to_string_lossy().to_lowercase().contains("\\microsoft\\windowsapps\\")
+    let normalized = path.to_string_lossy().replace('/', "\\").to_lowercase();
+    normalized.contains("\\microsoft\\windowsapps\\")
 }
 
 #[cfg(not(windows))]
@@ -63,8 +64,25 @@ fn is_store_alias(_: &Path) -> bool {
     false
 }
 
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    true
+}
+
 /// First match for any of `names` on PATH, preferring real installs over Windows
-/// app execution aliases.
+/// app execution aliases (and skipping 0-byte Store stub shims).
 pub(super) fn find_in_path(names: &[&str]) -> Option<PathBuf> {
     let path = super::userenv::current_path()?;
     let dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
@@ -73,9 +91,12 @@ pub(super) fn find_in_path(names: &[&str]) -> Option<PathBuf> {
         for dir in &dirs {
             for file in executable_names(name) {
                 let candidate = dir.join(&file);
-                if candidate.is_file() {
+                if is_executable_file(&candidate) {
                     if is_store_alias(&candidate) {
-                        alias.get_or_insert(candidate);
+                        // Windows Store app-execution stubs are 0-byte reparse points; skip them
+                        if fs::metadata(&candidate).is_ok_and(|m| m.len() > 0) {
+                            alias.get_or_insert(candidate);
+                        }
                     } else {
                         return Some(candidate);
                     }
@@ -132,17 +153,101 @@ pub(super) fn home() -> Result<PathBuf, String> {
     dirs::home_dir().ok_or_else(|| "Failed to get home directory".to_string())
 }
 
+static WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(unix)]
+pub(super) fn set_private_dir(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+pub(super) fn set_private_dir(_path: &Path) {}
+
+#[cfg(unix)]
+fn is_sensitive_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+    s.contains("/.ssh-at/")
+        || s.contains("/.ssh/")
+        || name == ".npmrc"
+        || name.starts_with("credentials")
+        || name == "settings.json"
+        || name == "config.toml"
+        || name == "config.json"
+}
+
+pub(super) fn read_optional_file(path: &Path) -> Result<String, String> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("Failed to read {}: {}", path.display(), e)),
+    }
+}
+
 pub(super) fn write_file(path: &Path, content: &str) -> Result<(), String> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        if dir.to_string_lossy().contains("/.ssh-at") || dir.ends_with(".ssh-at") || dir.ends_with(".ssh") {
+            set_private_dir(dir);
+        }
     }
-    fs::write(path, content).map_err(|e| {
+    let map_err = |e: std::io::Error| {
         if e.kind() == std::io::ErrorKind::PermissionDenied {
             format!("No permission to write {}", path.display())
         } else {
             format!("Failed to write {}: {}", path.display(), e)
         }
-    })
+    };
+
+    // Atomic temp-file write + rename; falls back to direct write if target is locked on Windows.
+    if let Some(dir) = path.parent() {
+        let seq = WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let tmp = dir.join(format!(".{}.sshui-{}-{}.tmp", name, std::process::id(), seq));
+        let write_tmp = (|| -> std::io::Result<()> {
+            use std::io::Write;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                let mut opts = fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                if is_sensitive_path(path) {
+                    opts.mode(0o600);
+                }
+                let mut f = opts.open(&tmp)?;
+                f.write_all(content.as_bytes())?;
+            }
+            #[cfg(not(unix))]
+            {
+                let mut f = fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+                f.write_all(content.as_bytes())?;
+            }
+            Ok(())
+        })();
+        if write_tmp.is_ok() {
+            if fs::rename(&tmp, path).is_ok() {
+                return Ok(());
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+
+    fs::write(path, content).map_err(map_err)?;
+    #[cfg(unix)]
+    if is_sensitive_path(path) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+pub(super) fn is_secret_name(name: &str) -> bool {
+    let upper = name.to_ascii_uppercase();
+    ["KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL", "BEARER", "COOKIE"]
+        .iter()
+        .any(|s| upper.contains(s))
 }
 
 pub(super) fn env_overrides(names: &[&str]) -> BTreeMap<String, String> {
@@ -153,22 +258,25 @@ pub(super) fn env_overrides(names: &[&str]) -> BTreeMap<String, String> {
                 .or_else(|| super::userenv::effective_var(&name.to_uppercase()))
                 .map(|v| {
                     // Never show secrets in the override warning
-                    let upper = name.to_uppercase();
-                    let secret = ["KEY", "TOKEN", "SECRET", "PASSWORD"].iter().any(|s| upper.contains(s));
-                    (name.to_string(), if secret { mask(&v) } else { v })
+                    (name.to_string(), if is_secret_name(name) { mask(&v) } else { v })
                 })
         })
         .collect()
 }
 
 pub(super) fn validate_url(value: &str, schemes: &[&str]) -> Result<(), String> {
-    let ok = schemes.iter().any(|s| value.starts_with(&format!("{}://", s)))
-        && value.split("://").nth(1).is_some_and(|rest| !rest.is_empty() && !rest.contains(char::is_whitespace));
-    if ok {
-        Ok(())
-    } else {
-        Err(format!("\"{}\" is not a valid {} URL", value, schemes.join("/")))
+    let invalid = || format!("\"{}\" is not a valid {} URL", value, schemes.join("/"));
+    if value.contains(char::is_whitespace) || value.chars().any(char::is_control) {
+        return Err(invalid());
     }
+    let parsed = url::Url::parse(value).map_err(|_| invalid())?;
+    if !schemes.contains(&parsed.scheme()) {
+        return Err(invalid());
+    }
+    if parsed.scheme() != "file" && parsed.host_str().is_none_or(str::is_empty) {
+        return Err(invalid());
+    }
+    Ok(())
 }
 
 // ── INI editing (npmrc has no sections; pip uses [global]) ───────────────────
@@ -191,7 +299,13 @@ fn parse_key(line: &str, allow_colon: bool) -> Option<&str> {
 
 fn section_name(line: &str) -> Option<&str> {
     let t = line.trim();
-    t.strip_prefix('[')?.strip_suffix(']').map(str::trim)
+    let rest = t.strip_prefix('[')?;
+    let end = rest.find(']')?;
+    let trailing = rest[end + 1..].trim();
+    if !trailing.is_empty() && !trailing.starts_with('#') && !trailing.starts_with(';') {
+        return None;
+    }
+    Some(rest[..end].trim())
 }
 
 /// Read `key = value` pairs of one section (`None` = before any section). Indented
@@ -283,8 +397,8 @@ pub(super) fn ini_set(content: &str, section: Option<&str>, key: &str, value: Op
     if let (Some(v), false) = (value, written) {
         let new_line = format!("{}{}{}", key, sep, v);
         match (section_found, section_end) {
-            (true, Some(end)) if target.is_some() => out.insert(end, new_line),
-            (true, _) => out.push(new_line),
+            (true, Some(end)) => out.insert(end, new_line),
+            (true, None) => out.push(new_line),
             _ => {
                 if out.last().is_some_and(|l| !l.trim().is_empty()) {
                     out.push(String::new());
@@ -372,7 +486,7 @@ fn npm_auths(entries: &[(String, String)]) -> Vec<NpmAuth> {
 
 pub(super) fn read_npmrc() -> Result<(PathBuf, String), String> {
     let path = npmrc_path()?;
-    let content = fs::read_to_string(&path).unwrap_or_default();
+    let content = read_optional_file(&path)?;
     Ok((path, content))
 }
 
@@ -431,7 +545,11 @@ pub async fn npm_set_config(key: String, value: Option<String>) -> Result<(), St
                     validate_url(v, &["http", "https"])?;
                 }
             }
-            "noproxy" => {}
+            "noproxy" => {
+                if value.as_deref().is_some_and(|v| v.chars().any(char::is_control)) {
+                    return Err("noproxy must not contain line breaks or control characters".into());
+                }
+            }
             "strict-ssl" => {
                 if value.as_deref().is_some_and(|v| v != "true" && v != "false") {
                     return Err("strict-ssl must be true or false".into());
@@ -455,8 +573,18 @@ pub async fn npm_set_config(key: String, value: Option<String>) -> Result<(), St
 /// "https://registry.npmjs.org" → "//registry.npmjs.org/" (npm's credential key prefix).
 fn npm_registry_prefix(url: &str) -> Result<String, String> {
     validate_url(url, &["http", "https"])?;
-    let rest = url.split("://").nth(1).unwrap_or_default();
-    Ok(format!("//{}/", rest.trim_end_matches('/')))
+    let parsed = url::Url::parse(url).map_err(|_| format!("\"{}\" is not a valid http/https URL", url))?;
+    let host = parsed.host_str().ok_or_else(|| format!("\"{}\" has no host", url))?;
+    let mut prefix = format!("//{}", host);
+    if let Some(port) = parsed.port() {
+        prefix.push_str(&format!(":{}", port));
+    }
+    let path = parsed.path().trim_end_matches('/');
+    if !path.is_empty() {
+        prefix.push_str(path);
+    }
+    prefix.push('/');
+    Ok(prefix)
 }
 
 /// Store (or remove) an auth token for a registry: `//host/path/:_authToken=...`.
@@ -523,7 +651,13 @@ pub struct PipInfo {
 /// The per-user pip config file. An existing file wins; otherwise the current
 /// recommended location is used.
 pub(super) fn pip_config_path() -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("PIP_CONFIG_FILE").filter(|p| !p.is_empty() && p != "os.devnull") {
+    if let Some(p) = std::env::var_os("PIP_CONFIG_FILE").filter(|p| {
+        let s = p.to_string_lossy();
+        !s.is_empty()
+            && s != "os.devnull"
+            && s != "/dev/null"
+            && !s.eq_ignore_ascii_case("NUL")
+    }) {
         return Ok(PathBuf::from(p));
     }
     let home = home()?;
@@ -567,7 +701,7 @@ pub async fn pip_info() -> Result<PipInfo, String> {
     blocking(|| {
         let python = python_bin().ok_or("Python is not installed")?;
         let path = pip_config_path()?;
-        let content = fs::read_to_string(&path).unwrap_or_default();
+        let content = read_optional_file(&path)?;
         let entries = ini_read(&content, Some("global"));
         Ok(PipInfo {
             pip_version: tool_version(&python, &["-m", "pip", "--version"]),
@@ -614,7 +748,7 @@ pub async fn pip_set_config(key: String, value: Option<String>) -> Result<(), St
             return Err(format!("Unsupported pip setting \"{}\"", key));
         }
         let path = pip_config_path()?;
-        let content = fs::read_to_string(&path).unwrap_or_default();
+        let content = read_optional_file(&path)?;
         write_file(&path, &ini_set(&content, Some("global"), &key, value.as_deref(), " = "))
     })
     .await?
@@ -703,6 +837,13 @@ fn auth_username(auth: &str) -> Option<String> {
 
 /// `docker-credential-<helper> list` → { server: username }
 fn helper_list(helper: &str) -> BTreeMap<String, String> {
+    if helper.is_empty()
+        || !helper
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return BTreeMap::new();
+    }
     let name = format!("docker-credential-{}", helper);
     let Some(bin) = find_in_path(&[name.as_str()]) else {
         return BTreeMap::new();
@@ -787,13 +928,18 @@ pub async fn docker_info() -> Result<DockerInfo, String> {
 pub async fn docker_login(server: String, username: String, password: String) -> Result<(), String> {
     blocking(move || {
         let bin = docker_bin().ok_or("Docker is not installed")?;
-        if username.trim().is_empty() || password.is_empty() {
+        let user = username.trim();
+        let srv = server.trim();
+        if user.is_empty() || password.is_empty() {
             return Err("Username and password are required".into());
         }
+        if user.starts_with('-') || srv.starts_with('-') || srv.contains(char::is_whitespace) {
+            return Err("Invalid registry server or username".into());
+        }
         let mut cmd = command(bin);
-        cmd.args(["login", "--username", username.trim(), "--password-stdin"]);
-        if !server.trim().is_empty() {
-            cmd.arg(server.trim());
+        cmd.args(["login", "--username", user, "--password-stdin"]);
+        if !srv.is_empty() {
+            cmd.arg(srv);
         }
         let output = run_with_input(cmd, Some(password.as_bytes()), Duration::from_secs(60))?;
         if output.status.success() {
@@ -809,10 +955,14 @@ pub async fn docker_login(server: String, username: String, password: String) ->
 pub async fn docker_logout(server: String) -> Result<(), String> {
     blocking(move || {
         let bin = docker_bin().ok_or("Docker is not installed")?;
+        let srv = server.trim();
+        if srv.starts_with('-') || srv.contains(char::is_whitespace) {
+            return Err("Invalid registry server".into());
+        }
         let mut cmd = command(bin);
         cmd.arg("logout");
-        if !server.trim().is_empty() {
-            cmd.arg(server.trim());
+        if !srv.is_empty() {
+            cmd.arg(srv);
         }
         let output = run_with_timeout(cmd, Duration::from_secs(30))?;
         if output.status.success() {
@@ -865,9 +1015,10 @@ pub async fn test_url(url: String, proxy: Option<String>) -> Result<UrlTestResul
         let curl = find_in_path(&["curl"]).ok_or("curl was not found on this system")?;
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         let mut cmd = command(curl);
-        cmd.args(["-sS", "-o", null, "-w", "%{http_code} %{time_total}", "--max-time", "10", "--max-filesize", "2000000"]);
-        if let Some(p) = proxy.filter(|p| !p.trim().is_empty()) {
-            cmd.arg("-x").arg(p.trim());
+        cmd.args(["-sS", "-g", "-o", null, "-w", "%{http_code} %{time_total}", "--max-time", "10", "--max-filesize", "2000000"]);
+        if let Some(p) = proxy.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+            validate_url(p, &["http", "https", "socks4", "socks4a", "socks5", "socks5h"])?;
+            cmd.arg("-x").arg(p);
         }
         cmd.arg(&url);
         let output = run_with_timeout(cmd, Duration::from_secs(15))?;

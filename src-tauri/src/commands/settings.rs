@@ -1,11 +1,20 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+use super::devtools::write_file;
+use super::proc::blocking;
+
+static SETTINGS_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
+    #[serde(default = "default_true")]
     pub auto_backup: bool,
+    #[serde(default = "default_backup_limit")]
     pub backup_limit: u32,
+    #[serde(default = "default_true")]
     pub confirm_delete: bool,
     /// Show the GitHub page in the sidebar
     #[serde(default = "default_true")]
@@ -44,6 +53,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_backup_limit() -> u32 {
+    10
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -66,44 +79,44 @@ impl Default for AppSettings {
     }
 }
 
-fn get_settings_path() -> Result<PathBuf, String> {
+fn settings_path() -> Result<PathBuf, String> {
     let home_dir = dirs::home_dir().ok_or("Failed to get home directory")?;
-    let ssh_at_dir = home_dir.join(".ssh-at");
+    Ok(home_dir.join(".ssh-at").join("settings.json"))
+}
 
-    if !ssh_at_dir.exists() {
-        fs::create_dir_all(&ssh_at_dir).map_err(|e| e.to_string())?;
+pub(super) fn load_settings_blocking() -> Result<AppSettings, String> {
+    let _guard = SETTINGS_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let path = settings_path()?;
+    match fs::read_to_string(&path) {
+        Ok(content) => {
+            let mut settings: AppSettings = serde_json::from_str(&content)
+                .map_err(|e| format!("Failed to parse settings: {}", e))?;
+            settings.backup_limit = settings.backup_limit.clamp(1, 50);
+            Ok(settings)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(AppSettings::default()),
+        Err(e) => Err(format!("Failed to read settings: {}", e)),
     }
-
-    Ok(ssh_at_dir.join("settings.json"))
 }
 
 #[tauri::command]
 pub async fn load_settings() -> Result<AppSettings, String> {
-    let settings_path = get_settings_path()?;
-
-    if !settings_path.exists() {
-        // 返回默认设置
-        return Ok(AppSettings::default());
-    }
-
-    let content = fs::read_to_string(&settings_path)
-        .map_err(|e| format!("Failed to read settings: {}", e))?;
-
-    let settings: AppSettings = serde_json::from_str(&content)
-        .map_err(|e| format!("Failed to parse settings: {}", e))?;
-
-    Ok(settings)
+    blocking(load_settings_blocking).await?
 }
 
 #[tauri::command]
-pub async fn save_settings(settings: AppSettings) -> Result<(), String> {
-    let settings_path = get_settings_path()?;
-
-    let content = serde_json::to_string_pretty(&settings)
-        .map_err(|e| format!("Failed to serialize settings: {}", e))?;
-
-    fs::write(&settings_path, content)
-        .map_err(|e| format!("Failed to write settings: {}", e))?;
-
-    Ok(())
+pub async fn save_settings(mut settings: AppSettings) -> Result<(), String> {
+    settings.backup_limit = settings.backup_limit.clamp(1, 50);
+    blocking(move || {
+        let _guard = SETTINGS_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let path = settings_path()?;
+        let content = serde_json::to_string_pretty(&settings)
+            .map_err(|e| format!("Failed to serialize settings: {}", e))?;
+        write_file(&path, &content)
+    })
+    .await?
 }

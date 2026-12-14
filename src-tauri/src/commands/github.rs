@@ -13,6 +13,7 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter};
 
+use super::devtools::{set_private_dir, validate_url};
 use super::proc::{blocking, command, open_url, run, run_with_timeout, stdout_text};
 
 /// Emitted during `github_login` with `{ code, url }` once gh prints the device code.
@@ -133,16 +134,42 @@ fn git_status() -> GitStatus {
         .filter(|o| o.status.success())
         .and_then(|o| stdout_text(&o))
         .map(|s| s.trim_start_matches("git version ").to_string());
+    if version.is_none() {
+        return GitStatus {
+            installed: false,
+            version: None,
+            user_name: None,
+            user_email: None,
+            http_proxy: None,
+            https_proxy: None,
+            credential_helper: None,
+        };
+    }
+
+    // Read all global config values in a single `git config --global --list` call
+    let mut globals: HashMap<String, String> = HashMap::new();
+    if let Some(output) = run("git", &["config", "--global", "--list"]) {
+        if output.status.success() {
+            for line in String::from_utf8_lossy(&output.stdout).lines() {
+                if let Some((k, v)) = line.split_once('=') {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        globals.insert(k.trim().to_ascii_lowercase(), v.to_string());
+                    }
+                }
+            }
+        }
+    }
     let credential_helper = run("git", &["config", "--get-urlmatch", "credential.helper", "https://github.com"])
         .and_then(|o| stdout_text(&o))
         .and_then(|s| s.lines().last().map(str::to_string));
     GitStatus {
-        installed: version.is_some(),
+        installed: true,
         version,
-        user_name: git_config("user.name"),
-        user_email: git_config("user.email"),
-        http_proxy: git_config("http.proxy"),
-        https_proxy: git_config("https.proxy"),
+        user_name: globals.remove("user.name"),
+        user_email: globals.remove("user.email"),
+        http_proxy: globals.remove("http.proxy"),
+        https_proxy: globals.remove("https.proxy"),
         credential_helper,
     }
 }
@@ -162,11 +189,26 @@ fn env_proxy() -> HashMap<String, String> {
 
 #[tauri::command]
 pub async fn github_status() -> Result<GithubStatus, String> {
-    blocking(|| GithubStatus {
-        gh: gh_status(),
-        git: git_status(),
-        env_proxy: env_proxy(),
-        known_host: github_is_known_host(),
+    blocking(|| {
+        std::thread::scope(|s| {
+            let gh_h = s.spawn(gh_status);
+            let git_h = s.spawn(git_status);
+            let known_h = s.spawn(github_is_known_host);
+            GithubStatus {
+                gh: gh_h.join().unwrap_or(GhStatus { installed: false, version: None, accounts: Vec::new() }),
+                git: git_h.join().unwrap_or(GitStatus {
+                    installed: false,
+                    version: None,
+                    user_name: None,
+                    user_email: None,
+                    http_proxy: None,
+                    https_proxy: None,
+                    credential_helper: None,
+                }),
+                env_proxy: env_proxy(),
+                known_host: known_h.join().unwrap_or(false),
+            }
+        })
     })
     .await
 }
@@ -221,7 +263,7 @@ pub async fn github_login(app: AppHandle) -> Result<(), String> {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 if let Some(code) = parse_device_code(&line) {
                     let _ = app.emit(LOGIN_CODE_EVENT, serde_json::json!({ "code": code, "url": DEVICE_URL }));
-                    open_url(DEVICE_URL);
+                    let _ = open_url(DEVICE_URL);
                 }
                 log.push_str(&line);
                 log.push('\n');
@@ -248,15 +290,25 @@ pub async fn github_login(app: AppHandle) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn github_login_cancel() -> Result<(), String> {
-    if let Some(mut child) = LOGIN_CHILD.lock().map_err(|e| e.to_string())?.take() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    Ok(())
+    blocking(|| {
+        if let Some(mut child) = LOGIN_CHILD.lock().unwrap_or_else(|p| p.into_inner()).take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        Ok(())
+    })
+    .await?
 }
 
 #[tauri::command]
 pub async fn github_logout(login: String) -> Result<(), String> {
+    let login = login.trim().to_string();
+    if login.is_empty()
+        || login.starts_with('-')
+        || !login.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '[' | ']'))
+    {
+        return Err("Invalid GitHub username".to_string());
+    }
     blocking(move || {
         let output = run("gh", &["auth", "logout", "--hostname", "github.com", "--user", &login])
             .ok_or("Failed to run GitHub CLI")?;
@@ -358,16 +410,22 @@ fn classify_ssh_output(text: &str) -> SshTestResult {
 pub async fn github_ssh_test() -> Result<SshTestResult, String> {
     blocking(|| {
         let keys = github_host_keys()?;
-        let temp = std::env::temp_dir().join(format!("sshui-github-known-hosts-{}", std::process::id()));
-        fs::write(&temp, known_hosts_lines(&keys).join("\n") + "\n").map_err(|e| e.to_string())?;
+        let mut temp = tempfile::Builder::new()
+            .prefix("sshui-github-known-hosts-")
+            .tempfile()
+            .map_err(|e| e.to_string())?;
+        temp.write_all((known_hosts_lines(&keys).join("\n") + "\n").as_bytes())
+            .map_err(|e| e.to_string())?;
+        temp.flush().map_err(|e| e.to_string())?;
 
+        // Quote UserKnownHostsFile so paths containing spaces (e.g. Windows user names) work
         let mut cmd = command("ssh");
         cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "StrictHostKeyChecking=yes"])
             .arg("-o")
-            .arg(format!("UserKnownHostsFile={}", temp.display()))
+            .arg(format!("UserKnownHostsFile=\"{}\"", temp.path().display()))
             .arg("git@github.com");
         let result = run_with_timeout(cmd, Duration::from_secs(25));
-        let _ = fs::remove_file(&temp);
+        drop(temp);
 
         Ok(match result {
             Ok(output) => {
@@ -394,6 +452,7 @@ pub async fn github_trust_host_keys() -> Result<usize, String> {
         let path = known_hosts_path().ok_or("Failed to get home directory")?;
         if let Some(dir) = path.parent() {
             fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            set_private_dir(dir);
         }
         let existing = fs::read_to_string(&path).unwrap_or_default();
         let missing: Vec<String> = known_hosts_lines(&keys)
@@ -418,13 +477,14 @@ pub async fn github_trust_host_keys() -> Result<usize, String> {
 // ── Git identity and proxy ────────────────────────────────────────────────────
 
 pub(super) fn git_set(key: &str, value: Option<&str>) -> Result<(), String> {
-    let output = match value.map(str::trim).filter(|v| !v.is_empty()) {
+    let trimmed = value.map(str::trim).filter(|v| !v.is_empty());
+    let output = match trimmed {
         Some(v) => run("git", &["config", "--global", key, v]),
         None => run("git", &["config", "--global", "--unset-all", key]),
     }
     .ok_or("Failed to run git")?;
     // Exit code 5 = unsetting a key that isn't set
-    if output.status.success() || (value.is_none() && output.status.code() == Some(5)) {
+    if output.status.success() || (trimmed.is_none() && output.status.code() == Some(5)) {
         Ok(())
     } else {
         Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
@@ -446,6 +506,7 @@ pub async fn github_set_git_proxy(proxy: Option<String>) -> Result<(), String> {
     blocking(move || {
         let value = proxy.as_deref().map(str::trim).filter(|v| !v.is_empty());
         if let Some(v) = value {
+            validate_url(v, &["http", "https", "socks5", "socks5h"])?;
             proxy_address(v)?;
         }
         git_set("http.proxy", value)?;
@@ -456,29 +517,25 @@ pub async fn github_set_git_proxy(proxy: Option<String>) -> Result<(), String> {
 
 /// `host:port` of a proxy URL such as `http://127.0.0.1:7890` or `socks5://host:1080`.
 pub(super) fn proxy_address(proxy: &str) -> Result<(String, u16), String> {
-    let without_scheme = proxy.split("://").nth(1).unwrap_or(proxy);
-    let authority = without_scheme.split('/').next().unwrap_or_default();
-    let host_port = authority.rsplit('@').next().unwrap_or_default();
-    let default_port = if proxy.starts_with("socks") { 1080 } else { 80 };
     let invalid = || format!("Invalid proxy address \"{}\"", proxy);
-    let parse_port = |p: &str| p.parse::<u16>().map_err(|_| format!("Invalid proxy port in \"{}\"", proxy));
-    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
-        // [ipv6] or [ipv6]:port
-        let (host, after) = rest.split_once(']').ok_or_else(invalid)?;
-        match after.strip_prefix(':') {
-            Some(p) => (host, parse_port(p)?),
-            None if after.is_empty() => (host, default_port),
-            None => return Err(invalid()),
-        }
-    } else {
-        match host_port.rsplit_once(':') {
-            Some((host, p)) => (host, parse_port(p)?),
-            None => (host_port, default_port),
-        }
-    };
-    if host.is_empty() {
-        return Err(format!("Invalid proxy address \"{}\"", proxy));
+    if proxy.contains(char::is_whitespace) || proxy.chars().any(char::is_control) {
+        return Err(invalid());
     }
+    let parsed = url::Url::parse(proxy).map_err(|_| invalid())?;
+    let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(invalid)?;
+    let default_port = if parsed.scheme().starts_with("socks") {
+        1080
+    } else if parsed.scheme() == "https" {
+        443
+    } else {
+        80
+    };
+    let port = parsed.port().unwrap_or(default_port);
+    if port == 0 {
+        return Err(format!("Invalid proxy port in \"{}\"", proxy));
+    }
+    // Strip brackets from IPv6 host_str() (e.g. "[::1]" -> "::1") for ToSocketAddrs
+    let host = host.trim_start_matches('[').trim_end_matches(']');
     Ok((host.to_string(), port))
 }
 
@@ -498,12 +555,17 @@ pub async fn github_test_proxy(proxy: Option<String>) -> Result<ProxyTestResult,
     blocking(move || {
         let proxy = proxy.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
         if let Some(p) = &proxy {
+            validate_url(p, &["http", "https", "socks5", "socks5h"])?;
             let (host, port) = proxy_address(p)?;
+            // Check every resolved address so dual-stack `localhost` (::1 + 127.0.0.1) works
             let reachable = (host.as_str(), port)
                 .to_socket_addrs()
                 .ok()
-                .and_then(|mut addrs| addrs.next())
-                .is_some_and(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(3)).is_ok());
+                .is_some_and(|addrs| {
+                    addrs
+                        .take(4)
+                        .any(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(2)).is_ok())
+                });
             if !reachable {
                 return Ok(ProxyTestResult {
                     reachable: false,
@@ -543,11 +605,9 @@ pub async fn github_test_proxy(proxy: Option<String>) -> Result<ProxyTestResult,
 
 #[tauri::command]
 pub async fn open_external_url(url: String) -> Result<(), String> {
-    if !url.starts_with("https://") {
-        return Err("Only https links can be opened".into());
-    }
-    open_url(&url);
-    Ok(())
+    let trimmed = url.trim().to_string();
+    validate_url(&trimmed, &["https"])?;
+    blocking(move || open_url(&trimmed)).await?
 }
 
 #[cfg(test)]

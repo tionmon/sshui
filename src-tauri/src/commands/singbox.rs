@@ -9,11 +9,17 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Duration;
 
-use super::devtools::{find_in_path, home, write_file};
+use super::devtools::{find_in_path, home, set_private_dir, write_file};
 use super::proc::{blocking, command, run_with_timeout, stdout_text};
+
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 const RECENT_LIMIT: usize = 10;
 /// sing-box configs are small; anything bigger is almost certainly the wrong file
@@ -35,12 +41,14 @@ fn store_path() -> Result<PathBuf, String> {
     Ok(home()?.join(".ssh-at").join("singbox.json"))
 }
 
-fn load_store() -> Store {
-    store_path()
-        .ok()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+fn load_store() -> Result<Store, String> {
+    let path = store_path()?;
+    match fs::read_to_string(&path) {
+        Ok(text) => serde_json::from_str(&text)
+            .map_err(|e| format!("Failed to parse {}: {}", path.display(), e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Store::default()),
+        Err(e) => Err(format!("Failed to read {}: {}", path.display(), e)),
+    }
 }
 
 fn save_store(store: &Store) -> Result<(), String> {
@@ -101,26 +109,18 @@ fn binary_version(bin: &Path) -> Option<String> {
     first.strip_prefix("sing-box version").map(|v| v.trim().to_string())
 }
 
-/// The user's choice, then a sing-box next to the config (GUI clients bundle one), then PATH.
-/// Graphical apps that happen to be named sing-box are skipped.
-fn locate_binary(store: &Store, config: Option<&Path>) -> Option<PathBuf> {
+/// The user's explicit binary choice, or `sing-box` on PATH.
+/// Intentionally does NOT execute untrusted executables sitting next to an opened JSON file.
+fn locate_binary(store: &Store) -> Option<PathBuf> {
     let usable = |p: &PathBuf| p.is_file() && !is_gui_app(p);
     if let Some(custom) = store.binary.as_deref().map(PathBuf::from).filter(usable) {
         return Some(custom);
     }
-    if let Some(dir) = config.and_then(Path::parent) {
-        for name in ["sing-box.exe", "sing-box"] {
-            let candidate = dir.join(name);
-            if usable(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
     find_in_path(&["sing-box"]).filter(usable)
 }
 
-fn binary_info(store: &Store, config: Option<&Path>) -> Option<SingboxBinary> {
-    locate_binary(store, config).map(|p| SingboxBinary { version: binary_version(&p), path: p.display().to_string() })
+fn binary_info(store: &Store) -> Option<SingboxBinary> {
+    locate_binary(store).map(|p| SingboxBinary { version: binary_version(&p), path: p.display().to_string() })
 }
 
 // ── Files ────────────────────────────────────────────────────────────────────
@@ -158,10 +158,17 @@ fn write_config(path: &Path, text: &str, expected: Option<&str>, force: bool) ->
         }
         let mut backup = path.as_os_str().to_owned();
         backup.push(".sshui-bak");
-        fs::write(PathBuf::from(backup), &current).map_err(|e| format!("Failed to back up {}: {}", path.display(), e))?;
+        let backup_path = PathBuf::from(backup);
+        fs::write(&backup_path, &current).map_err(|e| format!("Failed to back up {}: {}", path.display(), e))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o600));
+        }
     }
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let mut tmp = path.as_os_str().to_owned();
-    tmp.push(".sshui-tmp");
+    tmp.push(format!(".sshui-{}-{}.tmp", std::process::id(), seq));
     let tmp = PathBuf::from(tmp);
     write_file(&tmp, text)?;
     if fs::rename(&tmp, path).is_err() {
@@ -170,6 +177,21 @@ fn write_config(path: &Path, text: &str, expected: Option<&str>, force: bool) ->
         write_file(path, text)?;
     }
     Ok(WriteOutcome::Saved(revision(text.as_bytes())))
+}
+
+fn absolute_config_path(path: &str) -> Result<PathBuf, String> {
+    let p = PathBuf::from(path.trim());
+    if !p.is_absolute() {
+        return Err(format!("{} is not an absolute path", path));
+    }
+    let ext_ok = p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json") || e.eq_ignore_ascii_case("jsonc"));
+    if !ext_ok {
+        return Err(format!("{} must be a .json or .jsonc sing-box config file", path));
+    }
+    Ok(p)
 }
 
 fn absolute(path: &str) -> Result<PathBuf, String> {
@@ -236,25 +258,34 @@ pub struct SingboxSaveResult {
 #[tauri::command]
 pub async fn singbox_state() -> Result<SingboxState, String> {
     blocking(|| {
-        let store = load_store();
-        SingboxState {
+        let store = {
+            let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            load_store()?
+        };
+        Ok(SingboxState {
             recent: store.recent.iter().map(|p| RecentFile { path: p.clone(), exists: Path::new(p).is_file() }).collect(),
-            binary: binary_info(&store, None),
+            binary: binary_info(&store),
             custom_binary: store.binary.clone(),
-        }
+        })
     })
-    .await
+    .await?
 }
 
 fn open_blocking(path: &Path) -> Result<SingboxFile, String> {
     let (text, rev) = read_config(path)?;
-    let mut store = load_store();
     let display = path.display().to_string();
-    remember(&mut store, &display);
-    save_store(&store)?;
+    let (meta, binary) = {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut store = load_store()?;
+        remember(&mut store, &display);
+        save_store(&store)?;
+        let meta = store.files.get(&file_key(&display)).cloned().unwrap_or(Value::Null);
+        let binary = binary_info(&store);
+        (meta, binary)
+    };
     Ok(SingboxFile {
-        meta: store.files.get(&file_key(&display)).cloned().unwrap_or(Value::Null),
-        binary: binary_info(&store, Some(path)),
+        meta,
+        binary,
         path: display,
         text,
         revision: rev,
@@ -263,46 +294,70 @@ fn open_blocking(path: &Path) -> Result<SingboxFile, String> {
 
 #[tauri::command]
 pub async fn singbox_open(path: String) -> Result<SingboxFile, String> {
-    let path = absolute(&path)?;
+    let path = absolute_config_path(&path)?;
     blocking(move || open_blocking(&path)).await?
 }
 
-/// Create a new config file (refusing to overwrite one) and open it.
+/// Create a new config file (atomically refusing to overwrite an existing one) and open it.
 #[tauri::command]
 pub async fn singbox_create(path: String, text: String) -> Result<SingboxFile, String> {
-    let path = absolute(&path)?;
+    let path = absolute_config_path(&path)?;
     blocking(move || {
-        if path.exists() {
-            return Err(format!("{} already exists", path.display()));
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        write_file(&path, &text)?;
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!("{} already exists", path.display())
+                } else {
+                    format!("Failed to create {}: {}", path.display(), e)
+                }
+            })?;
+        file.write_all(text.as_bytes()).map_err(|e| format!("Failed to write {}: {}", path.display(), e))?;
+        drop(file);
         open_blocking(&path)
     })
     .await?
 }
 
 /// Run `sing-box check` on unsaved text, from the config's folder so relative paths resolve.
+/// Uses a private temporary file inside `~/.ssh-at/.tmp` (mode 0600 on Unix) so credentials
+/// are never exposed in world-readable `/tmp`.
 #[tauri::command]
 pub async fn singbox_check(path: String, text: String) -> Result<SingboxCheck, String> {
-    let path = absolute(&path)?;
+    let path = absolute_config_path(&path)?;
     blocking(move || {
-        let store = load_store();
-        let Some(bin) = locate_binary(&store, Some(&path)) else {
+        let bin = {
+            let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+            let store = load_store()?;
+            locate_binary(&store)
+        };
+        let Some(bin) = bin else {
             return Ok(SingboxCheck { available: false, ok: false, output: String::new() });
         };
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or_default();
-        let tmp = std::env::temp_dir().join(format!("sshui-singbox-check-{}-{}.json", std::process::id(), nanos));
-        fs::write(&tmp, &text).map_err(|e| e.to_string())?;
+        let tmp_dir = home()?.join(".ssh-at").join(".tmp");
+        fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+        set_private_dir(&tmp_dir);
+        let mut tmp = tempfile::Builder::new()
+            .prefix("sshui-singbox-check-")
+            .suffix(".json")
+            .tempfile_in(&tmp_dir)
+            .map_err(|e| e.to_string())?;
+        tmp.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+        tmp.flush().map_err(|e| e.to_string())?;
+        let tmp_path = tmp.path().to_path_buf();
+
         let mut cmd = command(&bin);
-        cmd.arg("check").arg("-c").arg(&tmp).arg("--disable-color");
+        cmd.arg("check").arg("-c").arg(&tmp_path).arg("--disable-color");
         if let Some(dir) = path.parent().filter(|d| d.is_dir()) {
             cmd.current_dir(dir);
         }
         let result = run_with_timeout(cmd, Duration::from_secs(30));
-        let _ = fs::remove_file(&tmp);
+        drop(tmp);
         let output = result?;
         let mut text = String::from_utf8_lossy(&output.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
@@ -313,7 +368,7 @@ pub async fn singbox_check(path: String, text: String) -> Result<SingboxCheck, S
             text.push_str(&stdout);
         }
         // Report errors against the real file, not the temporary copy
-        let text = text.replace(&tmp.display().to_string(), &path.display().to_string());
+        let text = text.replace(&tmp_path.display().to_string(), &path.display().to_string());
         Ok(SingboxCheck { available: true, ok: output.status.success(), output: text })
     })
     .await?
@@ -327,12 +382,13 @@ pub async fn singbox_save(
     revision: Option<String>,
     force: bool,
 ) -> Result<SingboxSaveResult, String> {
-    let path = absolute(&path)?;
+    let path = absolute_config_path(&path)?;
     blocking(move || {
         match write_config(&path, &text, revision.as_deref(), force)? {
             WriteOutcome::Conflict(current) => Ok(SingboxSaveResult { status: "conflict".into(), revision: current }),
             WriteOutcome::Saved(rev) => {
-                let mut store = load_store();
+                let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+                let mut store = load_store()?;
                 let display = path.display().to_string();
                 let key = file_key(&display);
                 if has_notes(&meta) {
@@ -349,17 +405,27 @@ pub async fn singbox_save(
     .await?
 }
 
-/// The current revision of a file (None when it's gone), to notice outside edits.
+/// The current revision of a file (None when it's gone or exceeds MAX_SIZE), to notice outside edits.
 #[tauri::command]
 pub async fn singbox_revision(path: String) -> Result<Option<String>, String> {
-    let path = absolute(&path)?;
-    blocking(move || fs::read(&path).ok().map(|bytes| revision(&bytes))).await
+    let path = absolute_config_path(&path)?;
+    blocking(move || {
+        let Ok(meta) = fs::metadata(&path) else {
+            return None;
+        };
+        if !meta.is_file() || meta.len() > MAX_SIZE {
+            return None;
+        }
+        fs::read(&path).ok().map(|bytes| revision(&bytes))
+    })
+    .await
 }
 
 #[tauri::command]
 pub async fn singbox_forget(path: String) -> Result<(), String> {
     blocking(move || {
-        let mut store = load_store();
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut store = load_store()?;
         let key = file_key(&path);
         store.recent.retain(|p| file_key(p) != key);
         save_store(&store)
@@ -371,10 +437,11 @@ pub async fn singbox_forget(path: String) -> Result<(), String> {
 #[tauri::command]
 pub async fn singbox_set_binary(path: Option<String>) -> Result<Option<SingboxBinary>, String> {
     blocking(move || {
-        let mut store = load_store();
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut store = load_store()?;
         match path.map(|p| p.trim().to_string()).filter(|p| !p.is_empty()) {
             Some(p) => {
-                let bin = PathBuf::from(&p);
+                let bin = absolute(&p)?;
                 if !bin.is_file() {
                     return Err(format!("{} doesn't exist", p));
                 }
@@ -392,7 +459,7 @@ pub async fn singbox_set_binary(path: Option<String>) -> Result<Option<SingboxBi
             None => {
                 store.binary = None;
                 save_store(&store)?;
-                Ok(binary_info(&store, None))
+                Ok(binary_info(&store))
             }
         }
     })

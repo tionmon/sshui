@@ -5,53 +5,47 @@
 mod commands;
 mod tray;
 
-use commands::{config, keys, backup, system, settings, hosts_file, github, devtools, userenv, proxy, rust, golang, wsl, agents, agent_profiles, singbox};
+use commands::{
+    agent_profiles, agents, backup, config, devtools, github, golang, hosts_file, keys, proxy,
+    rust, settings, singbox, system, userenv, wsl,
+};
 use tauri::Manager;
 
-#[cfg(target_os = "macos")]
-use objc2_app_kit::NSApplication;
-#[cfg(target_os = "macos")]
-use objc2_foundation::MainThreadMarker;
-
 fn main() {
-    eprintln!("[MAIN] Starting application...");
+    let mut builder = tauri::Builder::default();
 
-    eprintln!("[MAIN] Building Tauri app...");
-    tauri::Builder::default()
+    // Enforce a single running instance so launching SSHUI again while minimized to the
+    // tray focuses the existing window instead of spawning duplicate tray icons.
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            tray::show_main_window(app);
+        }));
+    }
+
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_clipboard_manager::init())
         .setup(|app| {
-            // Removed startup test - load_config() manages its own stack internally
-            eprintln!("[SETUP] Application initialized, ready to handle commands");
+            // Initialize system tray (gracefully continue on Linux environments without tray support)
+            let tray_ready = tray::create_tray(app.handle()).is_ok();
 
-            // Initialize system tray
-            tray::create_tray(app.handle())?;
-            eprintln!("[SETUP] System tray initialized");
-
-            // Intercept window close event to minimize to tray instead of exit
-            if let Some(window) = app.get_webview_window("main") {
-                let window_clone = window.clone();
-                window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                        api.prevent_close();
-                        let _ = window_clone.hide();
-
-                        #[cfg(target_os = "macos")]
-                        {
-                            let mtm = unsafe { MainThreadMarker::new_unchecked() };
-                            let app = NSApplication::sharedApplication(mtm);
-                            app.setActivationPolicy(objc2_app_kit::NSApplicationActivationPolicy::Accessory);
+            // Intercept window close event to minimize to tray instead of exit when tray is available
+            if tray_ready {
+                if let Some(window) = app.get_webview_window("main") {
+                    let handle = app.handle().clone();
+                    window.on_window_event(move |event| {
+                        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                            api.prevent_close();
+                            tray::hide_main_window(&handle);
                         }
-
-                        eprintln!("[WINDOW] Close button clicked, minimized to tray and hid Dock icon");
-                    }
-                });
+                    });
+                }
             }
 
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            config::test_simple,
             config::load_ssh_config,
             config::save_ssh_config,
             config::serialize_ssh_config,

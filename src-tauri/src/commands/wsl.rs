@@ -54,13 +54,32 @@ fn wslconfig_path() -> Result<PathBuf, String> {
     Ok(home()?.join(".wslconfig"))
 }
 
-/// wsl.exe prints UTF-16 unless WSL_UTF8 is honoured (older builds ignore it).
+/// wsl.exe prints UTF-16 LE unless WSL_UTF8 is honoured (older builds ignore it).
+/// Handles both ASCII and CJK/localized UTF-16 LE output reliably.
 fn decode_output(bytes: &[u8]) -> String {
-    if bytes.len() >= 2 && bytes.iter().skip(1).step_by(2).take(16).all(|&b| b == 0) {
-        let wide: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
-        String::from_utf16_lossy(&wide)
-    } else {
-        String::from_utf8_lossy(bytes).to_string()
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let wide: Vec<u16> = bytes[2..].as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+        return String::from_utf16_lossy(&wide);
+    }
+    if bytes.len() >= 2 && bytes.len().is_multiple_of(2) {
+        let odd_zeros = bytes.iter().skip(1).step_by(2).filter(|&&b| b == 0).count();
+        let pairs = bytes.len() / 2;
+        let has_nul = bytes.contains(&0);
+        // UTF-8 command output never contains NUL bytes; UTF-16 LE almost always has NULs
+        // on spaces, colons, digits, newlines or ASCII letters even in CJK locales.
+        if has_nul && (odd_zeros * 4 >= pairs || std::str::from_utf8(bytes).is_err()) {
+            let wide: Vec<u16> = bytes.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
+            return String::from_utf16_lossy(&wide);
+        }
+    }
+    String::from_utf8_lossy(bytes).to_string()
+}
+
+fn read_wslconfig(path: &std::path::Path) -> Result<String, String> {
+    match fs::read(path) {
+        Ok(bytes) => Ok(decode_output(&bytes).trim_start_matches('\u{feff}').to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("Failed to read {}: {}", path.display(), e)),
     }
 }
 
@@ -116,20 +135,51 @@ const SETTINGS: &[(&str, &str, Kind)] = &[
     ("experimental", "hostAddressLoopback", Kind::Bool),
 ];
 
-fn validate(kind: Kind, key: &str, v: &str) -> Result<(), String> {
-    let ok = match kind {
+fn validate(kind: Kind, key: &str, v: &str) -> Result<String, String> {
+    match kind {
         Kind::Size => {
             let upper = v.to_ascii_uppercase();
             let digits = upper.trim_end_matches(|c: char| c.is_ascii_alphabetic());
             let unit = &upper[digits.len()..];
-            digits.parse::<f64>().is_ok_and(|n| n >= 0.0) && ["", "B", "KB", "MB", "GB", "TB"].contains(&unit)
+            let valid_num = !digits.is_empty()
+                && !digits.contains(['e', 'E', '+', '-'])
+                && digits.parse::<f64>().is_ok_and(|n| n.is_finite() && n >= 0.0);
+            if valid_num && ["", "B", "KB", "MB", "GB", "TB"].contains(&unit) {
+                Ok(v.to_string())
+            } else {
+                Err(format!("\"{}\" is not a valid value for {}", v, key))
+            }
         }
-        Kind::Count => v.parse::<u64>().is_ok(),
-        Kind::Bool => v == "true" || v == "false",
-        Kind::Path => !v.contains(['\n', '\r']),
-        Kind::Choice(options) => options.iter().any(|o| o.eq_ignore_ascii_case(v)),
-    };
-    ok.then_some(()).ok_or_else(|| format!("\"{}\" is not a valid value for {}", v, key))
+        Kind::Count => match v.parse::<u64>() {
+            Ok(0) if key == "processors" => Err("processors must be at least 1".to_string()),
+            Ok(_) => Ok(v.to_string()),
+            Err(_) => Err(format!("\"{}\" is not a valid value for {}", v, key)),
+        },
+        Kind::Bool => {
+            if v == "true" || v == "false" {
+                Ok(v.to_string())
+            } else {
+                Err(format!("\"{}\" is not a valid value for {}", v, key))
+            }
+        }
+        Kind::Path => {
+            if v.contains(['\n', '\r', '\0']) {
+                return Err(format!("\"{}\" is not a valid value for {}", v, key));
+            }
+            // .wslconfig requires doubled backslashes for Windows paths
+            let normalized = if v.contains('\\') && !v.contains("\\\\") {
+                v.replace('\\', "\\\\")
+            } else {
+                v.to_string()
+            };
+            Ok(normalized)
+        }
+        Kind::Choice(options) => options
+            .iter()
+            .find(|o| o.eq_ignore_ascii_case(v))
+            .map(|canonical| (*canonical).to_string())
+            .ok_or_else(|| format!("\"{}\" is not a valid value for {}", v, key)),
+    }
 }
 
 #[tauri::command]
@@ -137,7 +187,7 @@ pub async fn wsl_info() -> Result<WslInfo, String> {
     blocking(|| {
         wsl_bin().ok_or("WSL is not installed")?;
         let path = wslconfig_path()?;
-        let content = fs::read_to_string(&path).unwrap_or_default();
+        let content = read_wslconfig(&path)?;
         let mut settings = BTreeMap::new();
         for section in ["wsl2", "experimental"] {
             for (key, value) in ini_read(&content, Some(section)) {
@@ -173,12 +223,13 @@ pub async fn wsl_set_config(section: String, key: String, value: Option<String>)
             .find(|(s, k, _)| *s == section && *k == key)
             .ok_or_else(|| format!("Unsupported WSL setting \"{}.{}\"", section, key))?;
         let value = value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
-        if let Some(v) = &value {
-            validate(*kind, &key, v)?;
-        }
+        let normalized = match value.as_deref() {
+            Some(v) => Some(validate(*kind, &key, v)?),
+            None => None,
+        };
         let path = wslconfig_path()?;
-        let content = fs::read_to_string(&path).unwrap_or_default();
-        write_file(&path, &ini_set(&content, Some(&section), &key, value.as_deref(), "="))
+        let content = read_wslconfig(&path)?;
+        write_file(&path, &ini_set(&content, Some(&section), &key, normalized.as_deref(), "="))
     })
     .await?
 }

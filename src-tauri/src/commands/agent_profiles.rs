@@ -15,13 +15,18 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter};
 use toml_edit::{value, Document, Item, Table};
 
 use super::agents::{agent, config_path, json_set, read_settings, read_text, save_settings_map, write_with_backup, Agent};
-use super::devtools::{mask, validate_url, write_file};
+use super::devtools::{mask, set_private_dir, validate_url, write_file};
 use super::proc::blocking;
 use super::userenv;
+
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+static ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const CHANGED_EVENT: &str = "agent-profiles-changed";
 pub const OFFICIAL_ID: &str = "official";
@@ -98,7 +103,17 @@ pub struct ProfilesState {
 fn store_path() -> Result<PathBuf, String> {
     let dir = dirs::home_dir().ok_or("Failed to get home directory")?.join(".ssh-at");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    set_private_dir(&dir);
     Ok(dir.join("agent-profiles.json"))
+}
+
+fn next_profile_id() -> String {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("p{:x}-{:x}", nanos, seq)
 }
 
 fn load_store() -> Result<Store, String> {
@@ -220,7 +235,24 @@ fn live(agent: Agent) -> Result<AgentProfile, String> {
 }
 
 fn same_url(a: &str, b: &str) -> bool {
-    a.trim().trim_end_matches('/').eq_ignore_ascii_case(b.trim().trim_end_matches('/'))
+    let norm = |s: &str| {
+        let t = s.trim().trim_end_matches('/');
+        if let Ok(u) = url::Url::parse(t) {
+            // Scheme & host are normalized lowercase by `url::Url`; path stays case-sensitive
+            u.as_str().trim_end_matches('/').to_string()
+        } else {
+            t.to_string()
+        }
+    };
+    norm(a) == norm(b)
+}
+
+fn effective_auth(auth: &str) -> &str {
+    if auth == "apikey" { "apikey" } else { "token" }
+}
+
+fn effective_wire(wire: &str) -> &str {
+    if wire.is_empty() { "responses" } else { wire }
 }
 
 /// Whether the live config is what applying `p` would produce.
@@ -231,8 +263,11 @@ fn matches(agent: Agent, p: &AgentProfile, live: &AgentProfile) -> bool {
     if p.id == OFFICIAL_ID {
         return models && live.base_url.is_empty() && live.api_key.is_empty();
     }
-    let auth = agent == Agent::Codex || p.api_key.is_empty() || p.auth == live.auth;
-    models && auth && same_url(&p.base_url, &live.base_url) && p.api_key == live.api_key
+    let auth_or_wire = match agent {
+        Agent::Claude => p.api_key.is_empty() || effective_auth(&p.auth) == effective_auth(&live.auth),
+        Agent::Codex => effective_wire(&p.wire_api) == effective_wire(&live.wire_api),
+    };
+    models && auth_or_wire && same_url(&p.base_url, &live.base_url) && p.api_key == live.api_key
 }
 
 // ── Applying ──────────────────────────────────────────────────────────────────
@@ -258,11 +293,10 @@ fn apply_claude(p: &AgentProfile) -> Result<(), String> {
     save_settings_map(&path, &settings)
 }
 
-fn apply_codex_doc(doc: &mut Document, p: &AgentProfile) {
+fn apply_codex_doc(doc: &mut Document, p: &AgentProfile) -> Result<(), String> {
     if p.id == OFFICIAL_ID {
-        if doc.get("model_provider").and_then(Item::as_str) == Some(CODEX_PROVIDER) {
-            doc.remove("model_provider");
-        }
+        // Switching to Official always clears model_provider (even if previously pointed elsewhere)
+        doc.remove("model_provider");
         if let Some(providers) = doc.get_mut("model_providers").and_then(Item::as_table_mut) {
             providers.remove(CODEX_PROVIDER);
             if providers.is_empty() {
@@ -275,16 +309,17 @@ fn apply_codex_doc(doc: &mut Document, p: &AgentProfile) {
             t.set_implicit(true);
             Item::Table(t)
         });
-        if let Some(providers) = providers.as_table_mut() {
-            let mut t = Table::new();
-            t.insert("name", value(p.name.as_str()));
-            t.insert("base_url", value(p.base_url.trim()));
-            t.insert("wire_api", value(if p.wire_api.is_empty() { "responses" } else { p.wire_api.as_str() }));
-            if !p.api_key.is_empty() {
-                t.insert("experimental_bearer_token", value(p.api_key.as_str()));
-            }
-            providers.insert(CODEX_PROVIDER, Item::Table(t));
+        let providers = providers
+            .as_table_mut()
+            .ok_or_else(|| "\"model_providers\" in config.toml is not a table".to_string())?;
+        let mut t = Table::new();
+        t.insert("name", value(p.name.as_str()));
+        t.insert("base_url", value(p.base_url.trim()));
+        t.insert("wire_api", value(effective_wire(&p.wire_api)));
+        if !p.api_key.is_empty() {
+            t.insert("experimental_bearer_token", value(p.api_key.as_str()));
         }
+        providers.insert(CODEX_PROVIDER, Item::Table(t));
         doc.insert("model_provider", value(CODEX_PROVIDER));
     }
     match p.model.trim() {
@@ -295,35 +330,57 @@ fn apply_codex_doc(doc: &mut Document, p: &AgentProfile) {
             doc.insert("model", value(m));
         }
     }
+    Ok(())
 }
 
 fn apply_codex(p: &AgentProfile) -> Result<(), String> {
     let (path, mut doc) = read_codex()?;
-    apply_codex_doc(&mut doc, p);
+    apply_codex_doc(&mut doc, p)?;
     write_with_backup(&path, &doc.to_string())
 }
 
 pub fn apply_blocking(agent_id: &str, id: &str) -> Result<(), String> {
     let agent = agent(agent_id)?;
-    let store = load_store()?;
-    let p = profiles_of(&store, agent)
-        .into_iter()
-        .find(|p| p.id == id)
-        .ok_or("This profile no longer exists")?;
+    let p = {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let store = load_store()?;
+        profiles_of(&store, agent)
+            .into_iter()
+            .find(|p| p.id == id)
+            .ok_or("This profile no longer exists")?
+    };
     match agent {
         Agent::Codex => apply_codex(&p),
         Agent::Claude => apply_claude(&p),
     }
 }
 
-/// Whether the user saved any profile besides the official one (for the tray).
-pub fn has_custom_profiles(agent_id: &str) -> bool {
-    let (Ok(agent), Ok(store)) = (agent(agent_id), load_store()) else { return false };
-    profiles_of(&store, agent).len() > 1
+pub struct MenuProfileList {
+    pub items: Vec<(String, String)>,
+    pub current_id: Option<String>,
+}
+
+/// Lightweight read-only profile list + active ID for the system tray (never mutates disk).
+pub fn load_menu_data(agent_id: &str) -> Option<MenuProfileList> {
+    let agent = agent(agent_id).ok()?;
+    let store = {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        load_store().ok()?
+    };
+    let profiles = profiles_of(&store, agent);
+    if profiles.len() <= 1 {
+        return None;
+    }
+    let current_id = live(agent)
+        .ok()
+        .and_then(|lv| profiles.iter().find(|p| matches(agent, p, &lv)).map(|p| p.id.clone()));
+    let items = profiles.into_iter().map(|p| (p.id, p.name)).collect();
+    Some(MenuProfileList { items, current_id })
 }
 
 pub fn state_blocking(agent_id: &str) -> Result<ProfilesState, String> {
     let agent = agent(agent_id)?;
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let mut store = load_store()?;
     let live = live(agent)?;
     // First visit: the official profile starts with the models already configured,
@@ -366,7 +423,7 @@ fn validate(agent: Agent, p: &AgentProfile) -> Result<(), String> {
 }
 
 fn notify(app: &AppHandle) {
-    crate::tray::refresh_menu(app);
+    crate::tray::refresh_menu_async(app);
     let _ = app.emit(CHANGED_EVENT, ());
 }
 
@@ -387,8 +444,10 @@ pub async fn agent_save_profile(
 ) -> Result<(), String> {
     blocking(move || {
         let agent_kind = self::agent(&agent)?;
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut store = load_store()?;
-        let existing = profiles_of(&store, agent_kind).into_iter().find(|p| !profile.id.is_empty() && p.id == profile.id);
+        let all = profiles_of(&store, agent_kind);
+        let existing = all.iter().find(|p| !profile.id.is_empty() && p.id == profile.id);
         let mut p = AgentProfile {
             name: profile.name.trim().to_string(),
             base_url: profile.base_url.trim().to_string(),
@@ -396,27 +455,35 @@ pub async fn agent_save_profile(
             opus_model: profile.opus_model.trim().to_string(),
             sonnet_model: profile.sonnet_model.trim().to_string(),
             haiku_model: profile.haiku_model.trim().to_string(),
+            auth: if agent_kind == Agent::Claude {
+                effective_auth(&profile.auth).to_string()
+            } else {
+                String::new()
+            },
+            wire_api: if agent_kind == Agent::Codex {
+                effective_wire(&profile.wire_api).to_string()
+            } else {
+                String::new()
+            },
             api_key: match api_key {
                 Some(k) => k.trim().to_string(),
-                None => existing.as_ref().map(|e| e.api_key.clone()).unwrap_or_default(),
+                None => existing.map(|e| e.api_key.clone()).unwrap_or_default(),
             },
             ..profile
         };
         if p.id.is_empty() {
-            p.id = format!(
-                "p{:x}",
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
-            );
+            p.id = next_profile_id();
         }
         if p.id == OFFICIAL_ID {
             p.base_url.clear();
             p.api_key.clear();
         }
         validate(agent_kind, &p)?;
-        let list = &mut store.agent_mut(agent_kind).profiles;
-        if list.iter().any(|x| x.id != p.id && x.name.eq_ignore_ascii_case(&p.name)) {
+        // Check against ALL profiles including the implicit Official profile
+        if all.iter().any(|x| x.id != p.id && x.name.eq_ignore_ascii_case(&p.name)) {
             return Err(format!("A profile named \"{}\" already exists", p.name));
         }
+        let list = &mut store.agent_mut(agent_kind).profiles;
         match list.iter_mut().find(|x| x.id == p.id) {
             Some(slot) => *slot = p,
             None => list.push(p),
@@ -435,6 +502,7 @@ pub async fn agent_delete_profile(app: AppHandle, agent: String, id: String) -> 
             return Err("The official profile can't be deleted".to_string());
         }
         let agent = self::agent(&agent)?;
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut store = load_store()?;
         store.agent_mut(agent).profiles.retain(|p| p.id != id);
         save_store(&store)
@@ -460,25 +528,27 @@ pub async fn agent_import_live(app: AppHandle, agent: String, name: String) -> R
         p.name = name.trim().to_string();
         if p.base_url.is_empty() && agent_kind == Agent::Codex {
             // Codex pointed at another endpoint through environment variables
-            p.base_url = userenv::effective_var("OPENAI_BASE_URL").unwrap_or_default();
+            p.base_url = userenv::effective_var("OPENAI_BASE_URL")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
             if p.api_key.is_empty() {
-                p.api_key = userenv::effective_var("OPENAI_API_KEY").unwrap_or_default();
+                p.api_key = userenv::effective_var("OPENAI_API_KEY")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
             }
         }
         if p.base_url.is_empty() {
             return Err("The current configuration uses the official endpoint; edit the Official profile instead".into());
         }
-        p.id = format!(
-            "p{:x}",
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
-        );
+        p.id = next_profile_id();
         validate(agent_kind, &p)?;
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut store = load_store()?;
-        let list = &mut store.agent_mut(agent_kind).profiles;
-        if list.iter().any(|x| x.name.eq_ignore_ascii_case(&p.name)) {
+        let all = profiles_of(&store, agent_kind);
+        if all.iter().any(|x| x.name.eq_ignore_ascii_case(&p.name)) {
             return Err(format!("A profile named \"{}\" already exists", p.name));
         }
-        list.push(p);
+        store.agent_mut(agent_kind).profiles.push(p);
         save_store(&store)
     })
     .await??;
@@ -505,7 +575,7 @@ mod tests {
     #[test]
     fn codex_profiles_round_trip() {
         let mut doc = "model = \"old\"\nnotify = [\"x\"]\n\n[mcp_servers.repl]\ncommand = \"node\"\n".parse::<Document>().unwrap();
-        apply_codex_doc(&mut doc, &relay());
+        apply_codex_doc(&mut doc, &relay()).unwrap();
         let text = doc.to_string();
         assert!(text.contains("model_provider = \"sshui\""), "{}", text);
         assert!(text.contains("[model_providers.sshui]\nname = \"Relay\"\nbase_url = \"https://relay.example.com/v1\""));
@@ -513,7 +583,7 @@ mod tests {
         assert!(text.contains("[mcp_servers.repl]"));
         assert!(!text.contains("[model_providers]\n"));
 
-        apply_codex_doc(&mut doc, &official(Agent::Codex));
+        apply_codex_doc(&mut doc, &official(Agent::Codex)).unwrap();
         let text = doc.to_string();
         assert!(!text.contains("sshui") && !text.contains("model ="), "{}", text);
         assert!(text.starts_with("notify = [\"x\"]\n"));

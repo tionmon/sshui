@@ -48,6 +48,12 @@ fn cargo_config_path() -> Result<PathBuf, String> {
     Ok(dir.join("config.toml"))
 }
 
+pub(super) fn cargo_config_display() -> String {
+    cargo_config_path()
+        .map(|p| format!("{} [http] proxy", p.display()))
+        .unwrap_or_else(|_| "~/.cargo/config.toml [http] proxy".into())
+}
+
 fn credentials_path() -> Result<PathBuf, String> {
     let dir = cargo_home()?;
     let legacy = dir.join("credentials");
@@ -184,22 +190,37 @@ pub async fn rust_info() -> Result<RustInfo, String> {
         let doc = read_toml(&config_path)?;
         let (registry_mirror, replaced_with) = mirror_of(&doc);
         let creds_path = credentials_path()?;
-        let token = read_toml(&creds_path)
-            .ok()
-            .and_then(|d| get(&d, &["registry", "token"]).and_then(Item::as_str).map(mask));
-        let toolchains = rustup
-            .as_ref()
-            .and_then(|bin| {
-                let mut cmd = command(bin);
-                cmd.args(["toolchain", "list"]);
-                run_with_timeout(cmd, Duration::from_secs(15)).ok()
-            })
-            .and_then(|o| stdout_text(&o))
-            .map(|t| parse_toolchains(&t))
-            .unwrap_or_default();
+        let token = read_toml(&creds_path).ok().and_then(|d| {
+            get(&d, &["registry", "token"])
+                .and_then(Item::as_str)
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .map(mask)
+        });
+        let (toolchains, cargo_version, rustup_version) = std::thread::scope(|s| {
+            let tc_h = s.spawn(|| {
+                rustup
+                    .as_ref()
+                    .and_then(|bin| {
+                        let mut cmd = command(bin);
+                        cmd.args(["toolchain", "list"]);
+                        run_with_timeout(cmd, Duration::from_secs(15)).ok()
+                    })
+                    .and_then(|o| stdout_text(&o))
+                    .map(|t| parse_toolchains(&t))
+                    .unwrap_or_default()
+            });
+            let cv_h = s.spawn(|| cargo.as_ref().and_then(|b| tool_version(b, &["--version"])));
+            let rv_h = s.spawn(|| rustup.as_ref().and_then(|b| tool_version(b, &["--version"])));
+            (
+                tc_h.join().unwrap_or_default(),
+                cv_h.join().ok().flatten(),
+                rv_h.join().ok().flatten(),
+            )
+        });
         Ok(RustInfo {
-            cargo_version: cargo.as_ref().and_then(|b| tool_version(b, &["--version"])),
-            rustup_version: rustup.as_ref().and_then(|b| tool_version(b, &["--version"])),
+            cargo_version,
+            rustup_version,
             toolchains,
             config_exists: config_path.exists(),
             config_path: config_path.display().to_string(),
@@ -280,6 +301,8 @@ fn set_value(doc: &mut Document, key: &str, raw: Option<&str>) -> Result<(), Str
             // libcurl also accepts a bare host:port
             if v.contains("://") {
                 validate_url(v, &["http", "https", "socks5", "socks5h"])?;
+            } else if v.contains(char::is_whitespace) || v.chars().any(char::is_control) {
+                return Err(format!("\"{}\" is not a valid proxy address", v));
             }
             Some(value(v))
         }
@@ -349,8 +372,10 @@ pub async fn rust_set_rustup_mirror(dist_server: Option<String>, update_root: Op
         for v in dist.iter().chain(root.iter()) {
             validate_url(v, &["http", "https"])?;
         }
-        userenv::set_user_var("RUSTUP_DIST_SERVER", dist.as_deref())?;
-        userenv::set_user_var("RUSTUP_UPDATE_ROOT", root.as_deref())
+        userenv::set_user_vars(&[
+            ("RUSTUP_DIST_SERVER", dist.as_deref()),
+            ("RUSTUP_UPDATE_ROOT", root.as_deref()),
+        ])
     })
     .await?
 }

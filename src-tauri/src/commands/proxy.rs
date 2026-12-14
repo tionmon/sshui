@@ -8,11 +8,19 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use tauri::{AppHandle, Emitter};
 
-use super::devtools::{find_in_path, ini_get, ini_read, ini_set, npm_bin, npmrc_path, pip_config_path, python_bin, read_npmrc, validate_url, write_file};
+use super::devtools::{
+    find_in_path, ini_get, ini_read, ini_set, npm_bin, npmrc_path, pip_config_path, python_bin,
+    read_npmrc, read_optional_file, set_private_dir, validate_url, write_file,
+};
 use super::proc::blocking;
 use super::{agents, github, rust, userenv};
+
+static STORE_LOCK: Mutex<()> = Mutex::new(());
+static ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const STATE_CHANGED_EVENT: &str = "proxy-state-changed";
 /// The built-in "no proxy" profile
@@ -73,6 +81,7 @@ pub struct ApplyResult {
 fn store_path() -> Result<PathBuf, String> {
     let dir = dirs::home_dir().ok_or("Failed to get home directory")?.join(".ssh-at");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    set_private_dir(&dir);
     Ok(dir.join("proxy-profiles.json"))
 }
 
@@ -117,8 +126,8 @@ fn location(target: &str) -> String {
         "git" => "git config --global http(s).proxy".into(),
         "npm" => path(npmrc_path()),
         "pip" => path(pip_config_path()),
-        "cargo" => "~/.cargo/config.toml [http] proxy".into(),
-        "claude" => "~/.claude/settings.json env".into(),
+        "cargo" => rust::cargo_config_display(),
+        "claude" => agents::claude_settings_display(),
         "env" => "HTTP_PROXY, HTTPS_PROXY, NO_PROXY".into(),
         "system" => "Windows Settings → Network → Proxy".into(),
         _ => String::new(),
@@ -127,7 +136,7 @@ fn location(target: &str) -> String {
 
 fn current(target: &str) -> Option<String> {
     match target {
-        "git" => github::git_config("https.proxy").or_else(|| github::git_config("http.proxy")),
+        "git" => github::git_config("http.proxy").or_else(|| github::git_config("https.proxy")),
         "npm" => {
             let entries = ini_read(&read_npmrc().ok()?.1, None);
             ini_get(&entries, "https-proxy").or_else(|| ini_get(&entries, "proxy"))
@@ -164,16 +173,16 @@ fn apply_target(target: &str, profile: Option<&ProxyProfile>) -> Result<(), Stri
         }
         "pip" => {
             let path = pip_config_path()?;
-            let content = fs::read_to_string(&path).unwrap_or_default();
+            let content = read_optional_file(&path)?;
             write_file(&path, &ini_set(&content, Some("global"), "proxy", url, " = "))
         }
         "cargo" => rust::set_cargo_proxy(url),
         "claude" => agents::set_claude_proxy(url, no_proxy),
-        "env" => {
-            userenv::set_user_var("HTTP_PROXY", url)?;
-            userenv::set_user_var("HTTPS_PROXY", url)?;
-            userenv::set_user_var("NO_PROXY", no_proxy)
-        }
+        "env" => userenv::set_user_vars(&[
+            ("HTTP_PROXY", url),
+            ("HTTPS_PROXY", url),
+            ("NO_PROXY", no_proxy),
+        ]),
         #[cfg(windows)]
         "system" => match profile {
             Some(p) => sysproxy::set(Some((&p.url, &p.no_proxy))),
@@ -203,33 +212,59 @@ fn state(store: &Store) -> ProxyState {
 }
 
 pub fn load_state() -> Result<ProxyState, String> {
-    Ok(state(&load_store()?))
+    let store = {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        load_store()?
+    };
+    Ok(state(&store))
+}
+
+/// Lightweight profile list for the system tray menu (no PATH scan or subprocess spawns).
+pub fn load_menu_data() -> Result<(Vec<ProxyProfile>, Option<String>), String> {
+    let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let store = load_store()?;
+    Ok((store.profiles, store.active_id))
 }
 
 /// Apply a profile (or `DIRECT_ID`) to every included, installed target.
 pub fn apply_blocking(id: &str) -> Result<Vec<ApplyResult>, String> {
-    let mut store = load_store()?;
-    let profile = if id == DIRECT_ID {
-        None
-    } else {
-        Some(store.profiles.iter().find(|p| p.id == id).cloned().ok_or("This proxy profile no longer exists")?)
+    let (targets_list, profile) = {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let store = load_store()?;
+        let profile = if id == DIRECT_ID {
+            None
+        } else {
+            Some(
+                store
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == id)
+                    .cloned()
+                    .ok_or("This proxy profile no longer exists")?,
+            )
+        };
+        (store.targets, profile)
     };
     let results: Vec<ApplyResult> = TARGETS
         .iter()
-        .filter(|t| store.targets.iter().any(|x| x == *t))
+        .filter(|t| targets_list.iter().any(|x| x == *t))
         .filter(|t| available(t))
         .map(|&t| match apply_target(t, profile.as_ref()) {
             Ok(()) => ApplyResult { target: t.to_string(), ok: true, message: String::new() },
             Err(e) => ApplyResult { target: t.to_string(), ok: false, message: e },
         })
         .collect();
-    store.active_id = Some(id.to_string());
-    save_store(&store)?;
+    if results.is_empty() || results.iter().any(|r| r.ok) {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let mut store = load_store()?;
+        store.active_id = Some(id.to_string());
+        save_store(&store)?;
+    }
     Ok(results)
 }
 
 fn notify(app: &AppHandle) {
-    crate::tray::refresh_menu(app);
+    crate::tray::refresh_menu_async(app);
     let _ = app.emit(STATE_CHANGED_EVENT, ());
 }
 
@@ -251,7 +286,13 @@ pub async fn proxy_save_profile(
     let saved = blocking(move || {
         let (name, url) = (name.trim().to_string(), url.trim().to_string());
         validate_profile(&name, &url)?;
-        let no_proxy = no_proxy.split([',', ';', ' ', '\n']).map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(",");
+        let no_proxy = no_proxy
+            .split([',', ';', ' ', '\n', '\r', '\t'])
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(",");
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut store = load_store()?;
         if store.profiles.iter().any(|p| p.name.eq_ignore_ascii_case(&name) && Some(&p.id) != id.as_ref()) {
             return Err(format!("A profile named \"{}\" already exists", name));
@@ -264,9 +305,11 @@ pub async fn proxy_save_profile(
                 existing.clone()
             }
             None => {
+                let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
                 let id = format!(
-                    "p{:x}",
-                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
+                    "p{:x}-{:x}",
+                    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0),
+                    seq
                 );
                 let profile = ProxyProfile { id, name, url, no_proxy };
                 store.profiles.push(profile.clone());
@@ -284,6 +327,7 @@ pub async fn proxy_save_profile(
 #[tauri::command]
 pub async fn proxy_delete_profile(app: AppHandle, id: String) -> Result<(), String> {
     blocking(move || {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut store = load_store()?;
         store.profiles.retain(|p| p.id != id);
         if store.active_id.as_deref() == Some(id.as_str()) {
@@ -299,6 +343,7 @@ pub async fn proxy_delete_profile(app: AppHandle, id: String) -> Result<(), Stri
 #[tauri::command]
 pub async fn proxy_set_targets(targets: Vec<String>) -> Result<(), String> {
     blocking(move || {
+        let _guard = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let mut store = load_store()?;
         store.targets = TARGETS.iter().filter(|t| targets.iter().any(|x| x == *t)).map(|t| t.to_string()).collect();
         save_store(&store)
@@ -346,10 +391,13 @@ mod sysproxy {
         let part = |name: &str| {
             server.split(';').find_map(|p| p.split_once('=').filter(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()))
         };
+        let ensure_scheme = |v: String, scheme: &str| {
+            if v.contains("://") { v } else { format!("{}://{}", scheme, v) }
+        };
         part("https")
             .or_else(|| part("http"))
-            .map(|v| format!("http://{}", v))
-            .or_else(|| part("socks").map(|v| format!("socks5://{}", v)))
+            .map(|v| ensure_scheme(v, "http"))
+            .or_else(|| part("socks").map(|v| ensure_scheme(v, "socks5")))
             .unwrap_or_else(|| server.to_string())
     }
 

@@ -54,17 +54,27 @@ pub fn current_path() -> Option<OsString> {
     std::env::var_os("PATH")
 }
 
-/// Set or remove a user environment variable. Windows only.
+/// Set or remove a single user environment variable. Windows only.
 pub fn set_user_var(name: &str, value: Option<&str>) -> Result<(), String> {
-    validate_name(name)?;
-    if value.is_some_and(|v| v.contains('\0') || v.len() > 32_767) {
-        return Err(format!("The value of {} is too long or contains invalid characters", name));
+    set_user_vars(&[(name, value)])
+}
+
+/// Atomically batch-update multiple user environment variables with a single backup snapshot
+/// and a single `WM_SETTINGCHANGE` broadcast. Windows only.
+pub fn set_user_vars(updates: &[(&str, Option<&str>)]) -> Result<(), String> {
+    for (name, value) in updates {
+        validate_name(name)?;
+        if value.is_some_and(|v| v.contains('\0') || v.len() > 32_767) {
+            return Err(format!("The value of {} is too long or contains invalid characters", name));
+        }
     }
     #[cfg(windows)]
     {
         backup()?;
-        win::set_user(name, value.filter(|v| !v.is_empty()))?;
-        win::sync_process(name);
+        for (name, value) in updates {
+            win::set_user(name, value.filter(|v| !v.is_empty()))?;
+            win::sync_process(name);
+        }
         win::broadcast_change();
         Ok(())
     }
@@ -108,6 +118,9 @@ fn backup_dir() -> Result<std::path::PathBuf, String> {
     Ok(dirs::home_dir().ok_or("Failed to get home directory")?.join(".ssh-at").join("env-backups"))
 }
 
+#[cfg(windows)]
+static BACKUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Snapshot the user variables before changing them; the newest 20 are kept.
 #[cfg(windows)]
 fn backup() -> Result<(), String> {
@@ -117,8 +130,9 @@ fn backup() -> Result<(), String> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis())
         .unwrap_or_default();
+    let seq = BACKUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let json = serde_json::to_string_pretty(&win::list(win::Scope::User)).map_err(|e| e.to_string())?;
-    std::fs::write(dir.join(format!("user-env-{}.json", stamp)), json).map_err(|e| e.to_string())?;
+    std::fs::write(dir.join(format!("user-env-{}-{:04}.json", stamp, seq)), json).map_err(|e| e.to_string())?;
     let mut files: Vec<_> = std::fs::read_dir(&dir)
         .map_err(|e| e.to_string())?
         .filter_map(|e| e.ok().map(|e| e.path()))
@@ -161,10 +175,11 @@ pub async fn env_state() -> Result<EnvState, String> {
 #[tauri::command]
 pub async fn env_set_var(name: String, value: Option<String>) -> Result<(), String> {
     super::proc::blocking(move || {
-        if name.eq_ignore_ascii_case("path") {
+        let trimmed = name.trim();
+        if trimmed.eq_ignore_ascii_case("path") {
             return Err("Edit PATH with the PATH editor".to_string());
         }
-        set_user_var(name.trim(), value.as_deref())
+        set_user_var(trimmed, value.as_deref())
     })
     .await?
 }
@@ -191,18 +206,21 @@ pub async fn env_set_user_path(entries: Vec<String>) -> Result<(), String> {
 /// Open Windows' own "Environment Variables" dialog.
 #[tauri::command]
 pub async fn env_open_dialog() -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        super::proc::command("rundll32.exe")
-            .args(["sysdm.cpl,EditEnvironmentVariables"])
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| e.to_string())
-    }
-    #[cfg(not(windows))]
-    {
-        Err("Only available on Windows".into())
-    }
+    super::proc::blocking(|| {
+        #[cfg(windows)]
+        {
+            super::proc::command("rundll32.exe")
+                .args(["sysdm.cpl,EditEnvironmentVariables"])
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        #[cfg(not(windows))]
+        {
+            Err("Only available on Windows".into())
+        }
+    })
+    .await?
 }
 
 #[cfg(windows)]
@@ -262,6 +280,27 @@ pub(crate) mod win {
         decode(&raw).map(|v| (v, raw.vtype == REG_EXPAND_SZ))
     }
 
+    /// True if `v` contains a Windows `%VAR%` environment reference (not a URL-encoded `%20`).
+    fn has_env_ref(v: &str) -> bool {
+        let mut rest = v;
+        while let Some(start) = rest.find('%') {
+            rest = &rest[start + 1..];
+            if let Some(end) = rest.find('%') {
+                let inner = &rest[..end];
+                if !inner.is_empty()
+                    && inner.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '(' || c == ')' || c == ' ')
+                    && inner.chars().any(|c| c.is_ascii_alphabetic())
+                {
+                    return true;
+                }
+                rest = &rest[end + 1..];
+            } else {
+                break;
+            }
+        }
+        false
+    }
+
     pub fn set_user(name: &str, value: Option<&str>) -> Result<(), String> {
         let key = RegKey::predef(HKEY_CURRENT_USER)
             .create_subkey(USER_KEY)
@@ -269,8 +308,8 @@ pub(crate) mod win {
             .0;
         match value {
             Some(v) => {
-                // Keep REG_EXPAND_SZ when the variable already had it or references %VARS%
-                let expand = get(Scope::User, name).is_some_and(|(_, e)| e) || v.contains('%');
+                // Keep REG_EXPAND_SZ only when the variable already had it or contains a %VAR% reference
+                let expand = get(Scope::User, name).is_some_and(|(_, e)| e) || has_env_ref(v);
                 key.set_raw_value(name, &encode(v, expand))
             }
             None => match key.delete_value(name) {
@@ -302,8 +341,9 @@ pub(crate) mod win {
 
     /// What a new process gets: the user value wins, except PATH which is system;user.
     pub fn effective(name: &str) -> Option<String> {
-        let user = get(Scope::User, name).map(|(v, _)| expand(&v));
-        let system = get(Scope::System, name).map(|(v, _)| expand(&v));
+        let maybe_expand = |(v, is_expand): (String, bool)| if is_expand { expand(&v) } else { v };
+        let user = get(Scope::User, name).map(maybe_expand);
+        let system = get(Scope::System, name).map(maybe_expand);
         if name.eq_ignore_ascii_case("path") {
             let joined: Vec<String> = system.into_iter().chain(user).filter(|p| !p.is_empty()).collect();
             return (!joined.is_empty()).then(|| joined.join(";"));

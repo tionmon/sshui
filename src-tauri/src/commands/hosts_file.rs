@@ -9,9 +9,13 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
+
+use super::devtools::set_private_dir;
+use super::proc::blocking;
 
 /// Emitted to the frontend whenever schemes or the hosts file change outside the page
 /// (e.g. a switch from the tray menu).
@@ -20,8 +24,11 @@ pub const STATE_CHANGED_EVENT: &str = "hosts-state-changed";
 const STORE_FILE: &str = "hosts-schemes.json";
 const BACKUP_DIR: &str = "hosts-backups";
 
-// Serializes read-modify-write cycles on the scheme store and the hosts file.
+// Serializes fast store operations (hosts-schemes.json); elevation writes use APPLY_LOCK
+// separately so an open UAC/admin prompt never blocks tray refreshes or state reads.
 static LOCK: Mutex<()> = Mutex::new(());
+static APPLY_LOCK: Mutex<()> = Mutex::new(());
+static ID_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct HostsScheme {
@@ -67,6 +74,7 @@ fn data_dir() -> Result<PathBuf, String> {
         .ok_or("Failed to get home directory")?
         .join(".ssh-at");
     fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    set_private_dir(&dir);
     Ok(dir)
 }
 
@@ -84,7 +92,8 @@ fn new_id() -> String {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    format!("{:x}", nanos)
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{:x}-{:x}", nanos, seq)
 }
 
 /// Normalize to LF line endings and strip a UTF-8 BOM.
@@ -211,12 +220,16 @@ fn read_system_hosts(path: &Path) -> Result<String, String> {
 }
 
 fn backup_system_hosts(dir: &Path, hosts_path: &Path, keep: usize) -> Result<(), String> {
-    let Ok(current) = fs::read(hosts_path) else {
-        return Ok(()); // nothing to back up
+    let current = match fs::read(hosts_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("Failed to read {} for backup: {}", hosts_path.display(), e)),
     };
     let backup_dir = dir.join(BACKUP_DIR);
     fs::create_dir_all(&backup_dir).map_err(|e| e.to_string())?;
-    fs::write(backup_dir.join(format!("hosts_{}.bak", now_millis())), current)
+    set_private_dir(&backup_dir);
+    let seq = ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    fs::write(backup_dir.join(format!("hosts_{}_{:04}.bak", now_millis(), seq)), current)
         .map_err(|e| format!("Failed to back up hosts file: {}", e))?;
 
     // Prune oldest backups (names sort chronologically)
@@ -283,18 +296,65 @@ fn flush_dns() {
     let _ = Command::new("resolvectl").arg("flush-caches").status();
 }
 
-fn temp_file(ext: &str) -> PathBuf {
-    std::env::temp_dir().join(format!("sshui-hosts-{}.{}", new_id(), ext))
+fn private_temp_dir() -> Result<PathBuf, String> {
+    let dir = data_dir()?.join(".tmp");
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    set_private_dir(&dir);
+    Ok(dir)
+}
+
+fn temp_file(prefix: &str, ext: &str) -> Result<PathBuf, String> {
+    Ok(private_temp_dir()?.join(format!("sshui-hosts-{}-{}.{}", prefix, new_id(), ext)))
+}
+
+fn write_exclusive(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)?;
+        f.write_all(bytes)
+    }
+    #[cfg(not(unix))]
+    {
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)?;
+        f.write_all(bytes)
+    }
 }
 
 const CANCELLED: &str = "Administrator permission was not granted. The hosts file was not changed.";
 
 #[cfg(windows)]
 mod elevated {
-    use super::{hidden, temp_file, CANCELLED};
+    use super::{hidden, temp_file, write_exclusive, CANCELLED};
     use std::fs;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
     use std::process::Command;
+
+    fn system_root() -> PathBuf {
+        std::env::var_os("SystemRoot")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+    }
+
+    fn powershell_path() -> PathBuf {
+        system_root()
+            .join("System32")
+            .join("WindowsPowerShell")
+            .join("v1.0")
+            .join("powershell.exe")
+    }
+
+    fn ipconfig_path() -> PathBuf {
+        system_root().join("System32").join("ipconfig.exe")
+    }
 
     fn ps_quote(p: &Path) -> String {
         format!("'{}'", p.display().to_string().replace('\'', "''"))
@@ -303,7 +363,7 @@ mod elevated {
     // Windows PowerShell 5.1 reads BOM-less scripts as ANSI; the BOM keeps non-ASCII
     // paths (e.g. a Chinese user name) intact.
     pub(super) fn write_script(path: &Path, body: &str) -> std::io::Result<()> {
-        fs::write(path, format!("\u{feff}{}", body))
+        write_exclusive(path, format!("\u{feff}{}", body).as_bytes())
     }
 
     /// Script run with administrator rights: copies `data` over `target`, clearing a
@@ -316,11 +376,12 @@ mod elevated {
                $item = Get-Item -LiteralPath $dst -Force -ErrorAction SilentlyContinue\n\
                if ($item -and $item.IsReadOnly) {{ $item.IsReadOnly = $false }}\n\
                [System.IO.File]::WriteAllBytes($dst, [System.IO.File]::ReadAllBytes({src}))\n\
-               ipconfig /flushdns | Out-Null\n\
+               & {ipconfig} /flushdns | Out-Null\n\
                exit 0\n\
              }} catch {{ exit 1 }}\n",
             dst = ps_quote(target),
             src = ps_quote(data),
+            ipconfig = ps_quote(&ipconfig_path()),
         )
     }
 
@@ -330,18 +391,19 @@ mod elevated {
         format!(
             "$inner = {inner}\n\
              try {{\n\
-               $p = Start-Process -FilePath 'powershell.exe' -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
+               $p = Start-Process -FilePath {ps} -Verb RunAs -Wait -PassThru -WindowStyle Hidden \
              -ArgumentList ('-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"' + $inner + '\"')\n\
                exit $p.ExitCode\n\
              }} catch {{ exit 1223 }}\n",
             inner = ps_quote(inner),
+            ps = ps_quote(&powershell_path()),
         )
     }
 
     pub fn write(target: &Path, bytes: &[u8]) -> Result<(), String> {
-        let data = temp_file("txt");
-        let inner = temp_file("ps1");
-        let outer = temp_file("ps1");
+        let data = temp_file("data", "txt")?;
+        let inner = temp_file("inner", "ps1")?;
+        let outer = temp_file("outer", "ps1")?;
         let cleanup = || {
             for p in [&data, &inner, &outer] {
                 let _ = fs::remove_file(p);
@@ -349,12 +411,12 @@ mod elevated {
         };
 
         let result = (|| {
-            fs::write(&data, bytes).map_err(|e| e.to_string())?;
+            write_exclusive(&data, bytes).map_err(|e| e.to_string())?;
             write_script(&inner, &inner_script(target, &data)).map_err(|e| e.to_string())?;
             write_script(&outer, &outer_script(&inner)).map_err(|e| e.to_string())?;
 
             let status = hidden(
-                Command::new("powershell.exe")
+                Command::new(powershell_path())
                     .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
                     .arg(&outer),
             )
@@ -378,7 +440,7 @@ mod elevated {
 
 #[cfg(target_os = "macos")]
 mod elevated {
-    use super::{temp_file, CANCELLED};
+    use super::{temp_file, write_exclusive, CANCELLED};
     use std::fs;
     use std::path::Path;
     use std::process::Command;
@@ -388,19 +450,24 @@ mod elevated {
     }
 
     pub fn write(target: &Path, bytes: &[u8]) -> Result<(), String> {
-        let data = temp_file("txt");
-        fs::write(&data, bytes).map_err(|e| e.to_string())?;
+        let data = temp_file("data", "txt")?;
+        write_exclusive(&data, bytes).map_err(|e| e.to_string())?;
 
         let shell = format!(
             "/bin/cp {} {} && {{ /usr/bin/dscacheutil -flushcache; /usr/bin/killall -HUP mDNSResponder; true; }}",
             sh_quote(&data),
             sh_quote(target)
         );
+        let escaped = shell
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('\r', "")
+            .replace('\n', "");
         let script = format!(
             "do shell script \"{}\" with administrator privileges with prompt \"SSHUI needs to update the hosts file.\"",
-            shell.replace('\\', "\\\\").replace('"', "\\\"")
+            escaped
         );
-        let output = Command::new("osascript").arg("-e").arg(script).output();
+        let output = Command::new("/usr/bin/osascript").arg("-e").arg(script).output();
         let _ = fs::remove_file(&data);
 
         let output = output.map_err(|e| format!("Failed to request administrator rights: {}", e))?;
@@ -417,15 +484,16 @@ mod elevated {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod elevated {
-    use super::{temp_file, CANCELLED};
+    use super::{temp_file, write_exclusive, CANCELLED};
     use std::fs;
     use std::path::Path;
     use std::process::Command;
 
     pub fn write(target: &Path, bytes: &[u8]) -> Result<(), String> {
-        let data = temp_file("txt");
-        fs::write(&data, bytes).map_err(|e| e.to_string())?;
-        let status = Command::new("pkexec").arg("/bin/cp").arg(&data).arg(target).status();
+        let data = temp_file("data", "txt")?;
+        write_exclusive(&data, bytes).map_err(|e| e.to_string())?;
+        let cp = if Path::new("/usr/bin/cp").is_file() { "/usr/bin/cp" } else { "/bin/cp" };
+        let status = Command::new("pkexec").arg(cp).arg(&data).arg(target).status();
         let _ = fs::remove_file(&data);
 
         match status.map_err(|e| format!("Failed to run pkexec: {}", e))?.code() {
@@ -461,29 +529,39 @@ fn state_in(dir: &Path, hosts_path: &Path) -> Result<HostsState, String> {
 }
 
 pub fn load_state() -> Result<HostsState, String> {
-    let _guard = LOCK.lock().map_err(|e| e.to_string())?;
+    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
     state_in(&data_dir()?, &system_hosts_path())
 }
 
 /// Write a scheme to the system hosts file and mark it active. Blocks while the
 /// OS elevation prompt is shown, so call it off the async runtime.
 pub fn apply_scheme_blocking(id: &str, keep_backups: usize) -> Result<HostsState, String> {
-    let _guard = LOCK.lock().map_err(|e| e.to_string())?;
+    let _apply_guard = APPLY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let dir = data_dir()?;
     let hosts_path = system_hosts_path();
-    let system_content = read_system_hosts(&hosts_path)?;
-    let mut store = load_store(&dir, &system_content)?;
-    let scheme = store
-        .schemes
-        .iter()
-        .find(|s| s.id == id)
-        .cloned()
-        .ok_or("Scheme not found")?;
 
+    let (system_content, scheme) = {
+        let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let system_content = read_system_hosts(&hosts_path)?;
+        let store = load_store(&dir, &system_content)?;
+        let scheme = store
+            .schemes
+            .iter()
+            .find(|s| s.id == id)
+            .cloned()
+            .ok_or("Scheme not found")?;
+        (system_content, scheme)
+    };
+
+    // Perform potentially blocking OS elevation prompt WITHOUT holding LOCK
     if !same_content(&system_content, &scheme.content) {
         backup_system_hosts(&dir, &hosts_path, keep_backups)?;
         write_system_hosts(&hosts_path, &scheme.content)?;
     }
+
+    let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let latest_system = read_system_hosts(&hosts_path)?;
+    let mut store = load_store(&dir, &latest_system)?;
     store.active_id = Some(scheme.id);
     save_store(&dir, &store)?;
     state_in(&dir, &hosts_path)
@@ -497,7 +575,7 @@ pub async fn apply_scheme(id: String) -> Result<HostsState, String> {
 }
 
 fn notify_changed(app: &AppHandle) {
-    crate::tray::refresh_menu(app);
+    crate::tray::refresh_menu_async(app);
     let _ = app.emit(STATE_CHANGED_EVENT, ());
 }
 
@@ -505,7 +583,7 @@ fn notify_changed(app: &AppHandle) {
 
 #[tauri::command]
 pub async fn load_hosts_state() -> Result<HostsState, String> {
-    load_state()
+    blocking(load_state).await?
 }
 
 #[tauri::command]
@@ -515,30 +593,32 @@ pub async fn save_hosts_scheme(
     name: String,
     content: String,
 ) -> Result<HostsScheme, String> {
-    let scheme = {
-        let _guard = LOCK.lock().map_err(|e| e.to_string())?;
+    let scheme = blocking(move || {
+        let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = data_dir()?;
         let system_content = read_system_hosts(&system_hosts_path())?;
         let mut store = load_store(&dir, &system_content)?;
         let scheme = upsert_scheme(&mut store, id, &name, &content)?;
         save_store(&dir, &store)?;
-        scheme
-    };
-    crate::tray::refresh_menu(&app);
+        Ok::<_, String>(scheme)
+    })
+    .await??;
+    crate::tray::refresh_menu_async(&app);
     Ok(scheme)
 }
 
 #[tauri::command]
 pub async fn delete_hosts_scheme(app: AppHandle, id: String) -> Result<(), String> {
-    {
-        let _guard = LOCK.lock().map_err(|e| e.to_string())?;
+    blocking(move || {
+        let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = data_dir()?;
         let system_content = read_system_hosts(&system_hosts_path())?;
         let mut store = load_store(&dir, &system_content)?;
         remove_scheme(&mut store, &id)?;
-        save_store(&dir, &store)?;
-    }
-    crate::tray::refresh_menu(&app);
+        save_store(&dir, &store)
+    })
+    .await??;
+    crate::tray::refresh_menu_async(&app);
     Ok(())
 }
 
@@ -555,11 +635,25 @@ pub async fn apply_hosts_scheme(app: AppHandle, id: String) -> Result<HostsState
 pub async fn save_system_hosts(app: AppHandle, content: String) -> Result<HostsState, String> {
     let keep = backup_limit().await;
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let _guard = LOCK.lock().map_err(|e| e.to_string())?;
+        let _apply_guard = APPLY_LOCK.lock().unwrap_or_else(|p| p.into_inner());
         let dir = data_dir()?;
         let hosts_path = system_hosts_path();
         backup_system_hosts(&dir, &hosts_path, keep)?;
         write_system_hosts(&hosts_path, &content)?;
+
+        // Reconcile active_id with the newly written hosts content
+        let _guard = LOCK.lock().unwrap_or_else(|p| p.into_inner());
+        let latest = read_system_hosts(&hosts_path)?;
+        let mut store = load_store(&dir, &latest)?;
+        let matched = store
+            .schemes
+            .iter()
+            .find(|s| same_content(&s.content, &latest))
+            .map(|s| s.id.clone());
+        if store.active_id != matched {
+            store.active_id = matched;
+            save_store(&dir, &store)?;
+        }
         state_in(&dir, &hosts_path)
     })
     .await
@@ -570,9 +664,13 @@ pub async fn save_system_hosts(app: AppHandle, content: String) -> Result<HostsS
 
 #[tauri::command]
 pub async fn open_hosts_backup_dir() -> Result<(), String> {
-    let dir = data_dir()?.join(BACKUP_DIR);
-    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    super::system::open_path(&dir)
+    blocking(|| {
+        let dir = data_dir()?.join(BACKUP_DIR);
+        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        set_private_dir(&dir);
+        super::system::open_path(&dir)
+    })
+    .await?
 }
 
 #[cfg(test)]
