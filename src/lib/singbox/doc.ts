@@ -212,14 +212,27 @@ export function stripJsonc(text: string): { text: string; changed: boolean } {
       changed = true
     } else if (c === '/' && text[i + 1] === '*') {
       const end = text.indexOf('*/', i + 2)
-      // Keep line breaks so error positions still line up
+      // Keep line breaks (\r and \n) so error positions still line up
       const body = text.slice(i, end < 0 ? text.length : end + 2)
-      out += body.replace(/[^\n]/g, ' ')
+      out += body.replace(/[^\r\n]/g, ' ')
       i = end < 0 ? text.length : end + 2
       changed = true
     } else if (c === ',') {
+      // Look ahead past whitespace AND comments to detect trailing commas like `"a": 1, // note\n}`
       let j = i + 1
-      while (j < text.length && /\s/.test(text[j])) j++
+      while (j < text.length) {
+        if (/\s/.test(text[j])) {
+          j++
+        } else if (text[j] === '/' && text[j + 1] === '/') {
+          j += 2
+          while (j < text.length && text[j] !== '\n') j++
+        } else if (text[j] === '/' && text[j + 1] === '*') {
+          const end = text.indexOf('*/', j + 2)
+          j = end < 0 ? text.length : end + 2
+        } else {
+          break
+        }
+      }
       if (text[j] === '}' || text[j] === ']') {
         changed = true
         out += ' '
@@ -252,7 +265,7 @@ function positionOf(text: string, offset: number) {
 }
 
 export function parseConfig(raw: string): ParsedText {
-  const text = raw.replace(/^﻿/, '')
+  const text = raw.replace(/^\uFEFF/, '')
   const { text: clean, changed } = stripJsonc(text)
   let doc: unknown
   try {

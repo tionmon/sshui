@@ -11,8 +11,12 @@ export interface JsonTabHandle {
   commit: () => boolean
 }
 
+interface JsonTabProps {
+  onPendingChange?: (pending: boolean) => void
+}
+
 /** The whole document as JSON, for anything the other tabs don't cover. */
-const JsonTab = forwardRef<JsonTabHandle>(function JsonTab(_, ref) {
+const JsonTab = forwardRef<JsonTabHandle, JsonTabProps>(function JsonTab({ onPendingChange }, ref) {
   const { t } = useTranslation()
   const session = useSingbox()
   const current = session ? textOf(session) : ''
@@ -26,6 +30,10 @@ const JsonTab = forwardRef<JsonTabHandle>(function JsonTab(_, ref) {
   }, [current])
 
   const pending = text !== current
+  useEffect(() => {
+    onPendingChange?.(pending)
+    return () => onPendingChange?.(false)
+  }, [pending, onPendingChange])
   const commit = () => {
     if (!pending) return true
     try {

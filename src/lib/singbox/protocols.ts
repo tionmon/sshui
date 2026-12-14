@@ -260,8 +260,18 @@ export function readField(node: Obj, field: FieldDef): unknown {
 
 export function writeField(node: Obj, field: FieldDef, value: unknown) {
   let v = value
-  if (field.kind === 'select' && NUMERIC_SELECTS.has(field.path) && node.type === 'shadowtls' && v) v = Number(v)
-  if ((field.kind === 'number' || field.kind === 'port') && typeof v === 'string') v = v.trim() === '' ? undefined : Number(v)
+  if (field.kind === 'select' && NUMERIC_SELECTS.has(field.path) && node.type === 'shadowtls' && v) {
+    const n = Number(v)
+    v = Number.isFinite(n) ? n : undefined
+  }
+  if ((field.kind === 'number' || field.kind === 'port') && typeof v === 'string') {
+    if (v.trim() === '') {
+      v = undefined
+    } else {
+      const n = Number(v)
+      v = Number.isFinite(n) ? n : undefined
+    }
+  }
   if (field.kind === 'bool') v = v ? true : undefined
   setIn(node, field.path, v)
 }
@@ -396,6 +406,20 @@ export const REALITY_FIELDS: FieldDef[] = [
  * doesn't add a duplicate.
  */
 export function nodeFingerprint(node: Obj): string {
-  const parts = [node.type, addressOf(node), node.uuid, node.password, node.private_key, node.method]
+  const peerPub = Array.isArray(node.peers) && isObj(node.peers[0]) ? node.peers[0].public_key : undefined
+  const sni = isObj(node.tls) ? node.tls.server_name : undefined
+  const transportPath = isObj(node.transport) ? (node.transport.path ?? node.transport.service_name) : undefined
+  const parts = [
+    node.type,
+    addressOf(node),
+    node.uuid,
+    node.username,
+    node.password,
+    node.private_key,
+    peerPub,
+    node.method,
+    sni,
+    transportPath,
+  ]
   return parts.map((p) => (p === undefined ? '' : String(p))).join('|')
 }

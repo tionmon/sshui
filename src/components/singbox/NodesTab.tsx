@@ -41,7 +41,6 @@ import { useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { groupsContaining, groupsOf, nodesOf, type NodeRef } from '../../lib/singbox/doc'
 import { addressOf, protocolOf } from '../../lib/singbox/protocols'
-import { detourUsers } from '../../lib/singbox/refs'
 import { deleteDisabled, duplicateNode, enableNodes, hideNodes, setMembership, unhideNodes } from '../../lib/singbox/ops'
 import { edit, useSingbox } from '../../lib/singbox/store'
 import type { Problem } from '../../lib/singbox/validate'
@@ -88,9 +87,9 @@ function NodesTab({ problems }: { problems: Problem[] }) {
   const [menu, setMenu] = useState<{ anchor: HTMLElement; node: NodeRef } | null>(null)
   const [groupMenu, setGroupMenu] = useState<HTMLElement | null>(null)
 
-  const nodes = nodesOf(doc)
-  const groups = groupsOf(doc)
-  const types = [...new Set(nodes.map((n) => n.type))]
+  const nodes = useMemo(() => nodesOf(doc), [doc])
+  const groups = useMemo(() => groupsOf(doc), [doc])
+  const types = useMemo(() => [...new Set(nodes.map((n) => n.type))], [nodes])
   const q = query.trim().toLowerCase()
   const visible = useMemo(
     () =>
@@ -101,9 +100,49 @@ function NodesTab({ problems }: { problems: Problem[] }) {
       ),
     [nodes, typeFilter, q],
   )
-  const errorsFor = (tag: string) => problems.filter((p) => p.tag === tag && p.tab === 'nodes' && p.level === 'error')
-  const chosen = [...selected].filter((tag) => nodes.some((n) => n.tag === tag))
-  const allVisibleSelected = visible.length > 0 && visible.every((n) => selected.has(n.tag))
+  const taggedVisible = useMemo(() => visible.filter((n) => n.tagged), [visible])
+
+  // Pre-index group memberships, detour users, and errors once per doc/problems change (O(N) instead of O(N^2))
+  const groupsByNode = useMemo(() => {
+    const map = new Map<string, string[]>()
+    for (const g of groups) {
+      const members = Array.isArray(g.value.outbounds) ? g.value.outbounds : []
+      for (const m of members) {
+        if (typeof m !== 'string') continue
+        const list = map.get(m)
+        if (list) list.push(g.tag)
+        else map.set(m, [g.tag])
+      }
+    }
+    return map
+  }, [groups])
+
+  const detourUsersByNode = useMemo(() => {
+    const map = new Map<string, string[]>()
+    for (const n of nodes) {
+      const via = typeof n.value.detour === 'string' ? n.value.detour : ''
+      if (!via) continue
+      const list = map.get(via)
+      if (list) list.push(n.tag)
+      else map.set(via, [n.tag])
+    }
+    return map
+  }, [nodes])
+
+  const errorsByNode = useMemo(() => {
+    const map = new Map<string, Problem[]>()
+    for (const p of problems) {
+      if (p.tab === 'nodes' && p.level === 'error' && p.tag) {
+        const list = map.get(p.tag)
+        if (list) list.push(p)
+        else map.set(p.tag, [p])
+      }
+    }
+    return map
+  }, [problems])
+
+  const chosen = [...selected].filter((tag) => nodes.some((n) => n.tagged && n.tag === tag))
+  const allVisibleSelected = taggedVisible.length > 0 && taggedVisible.every((n) => selected.has(n.tag))
 
   const toggle = (tag: string) => {
     const next = new Set(selected)
@@ -239,8 +278,9 @@ function NodesTab({ problems }: { problems: Problem[] }) {
                   <Checkbox
                     size="small"
                     checked={allVisibleSelected}
-                    indeterminate={!allVisibleSelected && visible.some((n) => selected.has(n.tag))}
-                    onChange={() => setSelected(allVisibleSelected ? new Set() : new Set(visible.map((n) => n.tag)))}
+                    disabled={taggedVisible.length === 0}
+                    indeterminate={!allVisibleSelected && taggedVisible.some((n) => selected.has(n.tag))}
+                    onChange={() => setSelected(allVisibleSelected ? new Set() : new Set(taggedVisible.map((n) => n.tag)))}
                   />
                 </TableCell>
                 <TableCell>{t('singbox.tag')}</TableCell>
@@ -253,10 +293,10 @@ function NodesTab({ problems }: { problems: Problem[] }) {
             </TableHead>
             <TableBody>
               {visible.map((n) => {
-                const memberOf = groupsContaining(doc, n.tag)
+                const memberOf = groupsByNode.get(n.tag) ?? []
                 const hidden = !!meta?.hidden[n.tag]
-                const errors = errorsFor(n.tag)
-                const users = detourUsers(doc, n.tag)
+                const errors = errorsByNode.get(n.tag) ?? []
+                const users = detourUsersByNode.get(n.tag) ?? []
                 return (
                   <TableRow key={`${n.section}-${n.index}`} hover selected={selected.has(n.tag)} sx={{ cursor: 'pointer' }} onClick={() => setDialog({ tag: n.tag, node: n.value })}>
                     <TableCell padding="checkbox" sx={{ pl: 1 }} onClick={(e) => e.stopPropagation()}>
@@ -403,10 +443,12 @@ function NodesTab({ problems }: { problems: Problem[] }) {
         ))}
       </Menu>
 
-      <NodeDialog open={!!dialog} originalTag={dialog?.tag ?? null} initial={dialog?.node ?? null} onClose={() => setDialog(null)} />
-      <ImportDialog open={importing} onClose={() => setImporting(false)} />
-      <RemoveDialog request={remove} onClose={() => setRemove(null)} />
-      <RelayDialog request={relay} onClose={() => setRelay(null)} />
+      {dialog && (
+        <NodeDialog open originalTag={dialog.tag} initial={dialog.node} onClose={() => setDialog(null)} />
+      )}
+      {importing && <ImportDialog open onClose={() => setImporting(false)} />}
+      {remove && <RemoveDialog request={remove} onClose={() => setRemove(null)} />}
+      {relay && <RelayDialog request={relay} onClose={() => setRelay(null)} />}
     </>
   )
 }

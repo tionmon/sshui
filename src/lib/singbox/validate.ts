@@ -83,10 +83,14 @@ export function validate(doc: Obj, version?: string | null): Problem[] {
   for (const cycle of findCycles(doc)) push('error', 'cycle', { tags: cycle.join(' → ') }, { tab: 'nodes' })
 
   for (const o of outbounds) {
-    const missing = missingFields(o.value)
-    if (missing.length) push('error', 'missingFields', { tag: o.tag, fields: missing.join(', ') }, { tab: 'nodes', tag: o.tag })
+    // Legacy WireGuard outbounds use `server`/`local_address` instead of `peers.0.*`; warn below without false missingFields errors
+    const legacyWg = o.type === 'wireguard' && o.section === 'outbounds'
+    if (!legacyWg) {
+      const missing = missingFields(o.value)
+      if (missing.length) push('error', 'missingFields', { tag: o.tag, fields: missing.join(', ') }, { tab: 'nodes', tag: o.tag })
+    }
     if (o.type === 'block' || o.type === 'dns') push('warning', 'deprecatedType', { tag: o.tag, type: o.type }, { tab: 'nodes', tag: o.tag })
-    if (o.type === 'wireguard' && o.section === 'outbounds') push('warning', 'legacyWireguard', { tag: o.tag }, { tab: 'nodes', tag: o.tag })
+    if (legacyWg) push('warning', 'legacyWireguard', { tag: o.tag }, { tab: 'nodes', tag: o.tag })
     if (typeof o.value.detour === 'string') {
       const target = outbounds.find((x) => x.tag === o.value.detour)
       if (target && (target.type === 'block' || target.type === 'dns')) {

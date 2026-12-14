@@ -3,7 +3,7 @@
  * anytls://, socks://, wireguard://), base64 subscription content, or pasted sing-box
  * outbound JSON into sing-box outbounds.
  */
-import { isGroupType, isObj, type Obj } from './doc'
+import { isGroupType, isObj, stripJsonc, type Obj } from './doc'
 
 export type ImportResult =
   | { ok: true; source: string; node: Obj }
@@ -170,10 +170,13 @@ function applyStream(node: Obj, o: StreamOptions, defaultTls: boolean) {
     case 'ws': {
       const transport: Obj = { type: 'ws' }
       let path = o.path || '/'
-      // "/path?ed=2048" means WebSocket early data
+      // "/path?ed=2048" or "/path?ed=2048&foo=bar" means WebSocket early data
       const ed = path.match(/[?&]ed=(\d+)/)
       if (ed) {
-        path = path.replace(/[?&]ed=\d+/, '').replace(/\?$/, '') || '/'
+        path = path
+          .replace(/\?ed=\d+&/, '?')
+          .replace(/[?&]ed=\d+/, '')
+          .replace(/\?$/, '') || '/'
         transport.max_early_data = Number(ed[1])
         transport.early_data_header_name = 'Sec-WebSocket-Protocol'
       }
@@ -237,7 +240,7 @@ function parseShadowsocks(link: string): Obj {
   const uri = parseUri(`ss://x@${main.slice(at + 1)}${query}${fragment}`)
   let userinfo = decode(rawUser)
   if (!userinfo.includes(':')) {
-    const decoded = decodeBase64(rawUser)
+    const decoded = decodeBase64(userinfo) ?? decodeBase64(rawUser)
     if (!decoded || !decoded.includes(':')) throw new LinkError('malformed')
     userinfo = decoded
   }
@@ -368,7 +371,11 @@ function hysteriaPorts(spec: string): { port?: number; ranges: string[] } {
 function parseHysteria2(uri: Uri): Obj {
   const { port, ranges } = hysteriaPorts(uri.port || '443')
   const extra = uri.params.get('mport')
-  if (extra) ranges.push(...hysteriaPorts(extra).ranges)
+  if (extra) {
+    const parsedExtra = hysteriaPorts(extra)
+    if (parsedExtra.port !== undefined) ranges.push(`${parsedExtra.port}:${parsedExtra.port}`)
+    ranges.push(...parsedExtra.ranges)
+  }
   const obfs = uri.params.get('obfs')
   const node: Obj = {
     type: 'hysteria2',
@@ -435,8 +442,8 @@ function parseSocks(uri: Uri): Obj {
   let pass: string | undefined
   if (uri.userinfo) {
     let info = decode(uri.userinfo)
-    // Some apps base64 the user:pass part
-    if (!info.includes(':')) info = decodeBase64(uri.userinfo) ?? info
+    // Some apps base64 the user:pass part (sometimes URL-encoded)
+    if (!info.includes(':')) info = decodeBase64(info) ?? decodeBase64(uri.userinfo) ?? info
     const colon = info.indexOf(':')
     user = colon < 0 ? info : info.slice(0, colon)
     pass = colon < 0 ? undefined : info.slice(colon + 1)
@@ -454,25 +461,41 @@ function parseSocks(uri: Uri): Obj {
 
 function parseWireGuard(uri: Uri): Obj {
   if (!uri.userinfo) throw new LinkError('malformed')
-  const p = uri.params
-  const publicKey = p.get('publickey') || p.get('public_key') || p.get('peer_public_key')
-  const address = list(p.get('address') || p.get('ip'))
+  const lowerParams = new Map<string, string>()
+  for (const [k, v] of uri.params) lowerParams.set(k.toLowerCase(), v)
+  const publicKey = lowerParams.get('publickey') || lowerParams.get('public_key') || lowerParams.get('peer_public_key')
+  const address = list(lowerParams.get('address') || lowerParams.get('ip'))
   if (!publicKey || !address) throw new LinkError('malformed')
-  const reserved = list(p.get('reserved'))?.map(Number)
+  let reserved: number[] | undefined
+  const rawReserved = lowerParams.get('reserved')
+  if (rawReserved) {
+    const nums = list(rawReserved)?.map(Number)
+    if (nums && nums.length === 3 && nums.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)) {
+      reserved = nums
+    } else {
+      const clean = rawReserved.trim().replace(/-/g, '+').replace(/_/g, '/')
+      try {
+        const bin = atob(clean + '='.repeat((4 - (clean.length % 4)) % 4))
+        if (bin.length === 3) reserved = [bin.charCodeAt(0), bin.charCodeAt(1), bin.charCodeAt(2)]
+      } catch {
+        // Ignore malformed reserved value
+      }
+    }
+  }
   return {
     type: 'wireguard',
     tag: uri.tag,
     address: address.map((a) => (a.includes('/') ? a : `${a}/${a.includes(':') ? 128 : 32}`)),
     private_key: decode(uri.userinfo),
-    mtu: Number(p.get('mtu')) || undefined,
+    mtu: Number(lowerParams.get('mtu')) || undefined,
     peers: [
       {
         address: uri.host,
         port: requirePort(uri.port || '51820'),
         public_key: publicKey,
-        pre_shared_key: p.get('presharedkey') || p.get('pre_shared_key') || undefined,
+        pre_shared_key: lowerParams.get('presharedkey') || lowerParams.get('pre_shared_key') || undefined,
         allowed_ips: ['0.0.0.0/0', '::/0'],
-        reserved: reserved && reserved.length === 3 && reserved.every((n) => Number.isInteger(n)) ? reserved : undefined,
+        reserved,
       },
     ],
   }
@@ -532,7 +555,7 @@ function fromJson(text: string): ImportResult[] | null {
   if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null
   let value: unknown
   try {
-    value = JSON.parse(trimmed)
+    value = JSON.parse(stripJsonc(trimmed).text)
   } catch {
     return null
   }

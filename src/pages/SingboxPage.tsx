@@ -164,8 +164,12 @@ function Welcome({ onOpen, onCreate, opening }: { onOpen: (path?: string) => voi
                     <IconButton
                       size="small"
                       onClick={async () => {
-                        await singboxForget(r.path)
-                        reload()
+                        try {
+                          await singboxForget(r.path)
+                          reload()
+                        } catch (e) {
+                          toast(errorMessage(e), 'error')
+                        }
                       }}
                     >
                       <Close />
@@ -198,8 +202,12 @@ function Welcome({ onOpen, onCreate, opening }: { onOpen: (path?: string) => voi
                 <Button
                   size="small"
                   onClick={async () => {
-                    await singboxSetBinary(null)
-                    reload()
+                    try {
+                      await singboxSetBinary(null)
+                      reload()
+                    } catch (e) {
+                      toast(errorMessage(e), 'error')
+                    }
                   }}
                 >
                   {t('singbox.automatic')}
@@ -274,6 +282,8 @@ function SingboxPage() {
     closeSession()
   }
 
+  const [jsonPending, setJsonPending] = useState(false)
+  const canSave = dirty || jsonPending
   const changeTab = (next: PageTab) => {
     // Unapplied JSON edits are applied when leaving the tab, or keep you there if invalid
     if (tab === 'json' && next !== 'json' && jsonRef.current && !jsonRef.current.commit()) return
@@ -282,6 +292,7 @@ function SingboxPage() {
 
   const review = () => {
     if (tab === 'json' && jsonRef.current && !jsonRef.current.commit()) return
+    if (!isDirty(getSession())) return
     setReviewing(true)
   }
 
@@ -413,7 +424,7 @@ function SingboxPage() {
               {t('singbox.openOther')}
             </Button>
             <Button onClick={close}>{t('common.close')}</Button>
-            <Button variant="contained" startIcon={<SaveOutlined />} onClick={review} disabled={!dirty}>
+            <Button variant="contained" startIcon={<SaveOutlined />} onClick={review} disabled={!canSave}>
               {t('singbox.reviewSave')}
             </Button>
           </>
@@ -452,9 +463,9 @@ function SingboxPage() {
       {tab === 'nodes' && <NodesTab problems={problems} />}
       {tab === 'groups' && <GroupsTab problems={problems} />}
       {tab === 'rules' && <RulesTab problems={problems} />}
-      {tab === 'json' && <JsonTab ref={jsonRef} />}
+      {tab === 'json' && <JsonTab ref={jsonRef} onPendingChange={setJsonPending} />}
 
-      <ReviewDialog open={reviewing} problems={problems} onClose={() => setReviewing(false)} />
+      {reviewing && <ReviewDialog open problems={problems} onClose={() => setReviewing(false)} />}
     </Box>
   )
 }

@@ -98,7 +98,7 @@ function RuleSetDialog({ open, index, initial, onClose }: { open: boolean; index
       if (routeTo) saveRule(s, null, { rule_set: tags, outbound: routeTo })
       return added
     })
-    toast(t('singbox.ruleSetsAdded', { count: added.length }))
+    toast(added.length > 0 ? t('singbox.ruleSetsAdded', { count: added.length }) : t('singbox.ruleAdded'))
     onClose()
   }
 

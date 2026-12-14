@@ -123,10 +123,11 @@ function NodeDialog({
   const taken = useMemo(() => new Set(allOutbounds(doc).filter((o) => o.tagged && o.tag !== originalTag).map((o) => o.tag)), [doc, originalTag])
   const tagError = !tag ? t('singbox.tagRequired') : taken.has(tag) ? t('singbox.tagTaken') : null
   const missing = missingFields(node)
-  const portBad = ['server_port', 'peers.0.port'].some((p) => {
-    const v = p === 'server_port' ? node.server_port : isObj(node.peers?.[0]) ? node.peers[0].port : undefined
-    return v !== undefined && !isValidPort(v)
-  })
+  const hasInvalidPort = (candidate: Obj) =>
+    ['server_port', 'peers.0.port'].some((p) => {
+      const v = p === 'server_port' ? candidate.server_port : isObj(candidate.peers?.[0]) ? candidate.peers[0].port : undefined
+      return v !== undefined && !isValidPort(v)
+    })
   const security = securityOf(node)
   const transportType = isObj(node.transport) ? String(node.transport.type ?? '') : ''
   const hidden = originalTag && session?.current.meta.hidden[originalTag]
@@ -165,19 +166,23 @@ function NodeDialog({
     if (tab === 'json') {
       try {
         final = parseConfig(jsonText).doc
+        if (typeof final.type !== 'string' || !final.type.trim()) {
+          throw new Error(t('singbox.jsonNeedsType'))
+        }
       } catch (e) {
         setJsonError(errorMessage(e))
         return
       }
     }
     const finalTag = typeof final.tag === 'string' ? final.tag.trim() : ''
-    if (!finalTag || taken.has(finalTag) || missingFields(final).length || portBad) {
+    if (!finalTag || taken.has(finalTag) || missingFields(final).length || hasInvalidPort(final)) {
       if (tab === 'json') setNode(final)
       setTab('form')
       return
     }
+    const safeGroups = groups.filter((g) => g !== final.detour)
     try {
-      edit((s) => saveNode(s, originalTag, { ...final, tag: finalTag }, groups))
+      edit((s) => saveNode(s, originalTag, { ...final, tag: finalTag }, safeGroups))
       toast(originalTag ? t('singbox.nodeSaved', { tag: finalTag }) : t('singbox.nodeAdded', { tag: finalTag }))
       onClose()
     } catch (e) {
@@ -232,8 +237,7 @@ function NodeDialog({
                 disabled={!!originalTag}
                 onChange={(e) => setNode(newNode(e.target.value, node))}
               >
-                {!protocolOf(String(node.type)) && <MenuItem value={String(node.type)}>{String(node.type)}</MenuItem>}
-                {(originalTag ? [def ?? { type: node.type, label: node.type }] : ADDABLE).map((p) => (
+                {(originalTag ? [def ?? { type: String(node.type), label: String(node.type) }] : !def ? [{ type: String(node.type), label: String(node.type) }, ...ADDABLE] : ADDABLE).map((p) => (
                   <MenuItem key={p.type} value={p.type}>
                     {p.label}
                   </MenuItem>

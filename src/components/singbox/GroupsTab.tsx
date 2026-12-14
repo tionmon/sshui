@@ -155,8 +155,10 @@ function GroupsTab({ problems }: { problems: Problem[] }) {
           </Typography>
         </Paper>
       )}
-      <GroupDialog open={!!dialog} originalTag={dialog?.tag ?? null} initial={dialog?.group ?? null} onClose={() => setDialog(null)} />
-      <RemoveDialog request={remove} onClose={() => setRemove(null)} />
+      {dialog && (
+        <GroupDialog open originalTag={dialog.tag} initial={dialog.group} onClose={() => setDialog(null)} />
+      )}
+      {remove && <RemoveDialog request={remove} onClose={() => setRemove(null)} />}
     </>
   )
 }

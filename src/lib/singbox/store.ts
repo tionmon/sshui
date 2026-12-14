@@ -110,8 +110,13 @@ export function redo() {
 
 /** Throw away unsaved edits. */
 export function revert() {
-  if (!session) return
-  session = { ...session, current: clone(session.saved), past: [...session.past, session.current], future: [] }
+  if (!session || !isDirty(session)) return
+  session = {
+    ...session,
+    current: clone(session.saved),
+    past: [...session.past, session.current].slice(-HISTORY_LIMIT),
+    future: [],
+  }
   emit()
 }
 

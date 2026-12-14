@@ -224,7 +224,13 @@ function GroupDialog({ open, originalTag, initial, onClose }: { open: boolean; o
       return
     }
     try {
-      setGroup(parseConfig(jsonText).doc)
+      const parsed = parseConfig(jsonText).doc
+      if (!isGroupType(parsed.type)) {
+        setJsonError(t('singbox.notAGroup'))
+        return
+      }
+      setGroup(parsed)
+      setJsonError(null)
       setTab('form')
     } catch (e) {
       setJsonError(errorMessage(e))

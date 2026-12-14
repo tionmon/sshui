@@ -162,7 +162,13 @@ export function saveNode(s: Snapshot, originalTag: string | null, node: Obj, gro
     renameRefs(s.doc, 'outbound', originalTag, tag)
     renameMeta(s, originalTag, tag)
   }
-  s.doc[existing.section][existing.index] = node
+  const targetSection = sectionFor(node)
+  if (targetSection !== existing.section) {
+    s.doc[existing.section].splice(existing.index, 1)
+    sectionList(s.doc, targetSection).push(node)
+  } else {
+    s.doc[existing.section][existing.index] = node
+  }
   setMembership(s, tag, groups)
   return tag
 }
@@ -455,15 +461,21 @@ export function addQuickRule(s: Snapshot, kind: QuickRule, source?: RuleSetSourc
       return true
     }
     case 'blockAds': {
-      const tag = ensurePresetRuleSet(s, 'geosite', 'category-ads-all', source)
-      if (has((r) => Array.isArray(r.rule_set) ? r.rule_set.includes(tag) : r.rule_set === tag)) return false
+      const tag = 'geosite-category-ads-all'
+      const hasRuleSet = (r: Obj, target: string) =>
+        Array.isArray(r.rule_set) ? r.rule_set.includes(target) : r.rule_set === target
+      if (has((r) => hasRuleSet(r, tag))) return false
+      ensurePresetRuleSet(s, 'geosite', 'category-ads-all', source)
       rules.splice(earlyIndex(rules, ['sniff', 'hijack-dns']), 0, { rule_set: [tag], action: 'reject' })
       return true
     }
     case 'cnDirect': {
-      const site = ensurePresetRuleSet(s, 'geosite', 'cn', source)
+      const site = 'geosite-cn'
+      const hasRuleSet = (r: Obj, target: string) =>
+        Array.isArray(r.rule_set) ? r.rule_set.includes(target) : r.rule_set === target
+      if (has((r) => hasRuleSet(r, site))) return false
+      ensurePresetRuleSet(s, 'geosite', 'cn', source)
       const ip = ensurePresetRuleSet(s, 'geoip', 'cn', source)
-      if (has((r) => Array.isArray(r.rule_set) && r.rule_set.includes(site))) return false
       rules.push({ rule_set: [site, ip], outbound: directTag(s) })
       return true
     }

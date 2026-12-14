@@ -81,7 +81,12 @@ function RulesTab({ problems }: { problems: Problem[] }) {
   const outbounds = allOutbounds(doc)
     .filter((o) => o.tagged && !['dns', 'block'].includes(o.type))
     .map((o) => ({ tag: o.tag, type: o.type }))
-  const ruleProblems = (index: number) => problems.filter((p) => p.tab === 'rules' && p.params.index === index + 1)
+  const ruleProblems = (index: number) =>
+    problems.filter(
+      (p) =>
+        p.tab === 'rules' &&
+        (p.params.index === index + 1 || (p.site?.at === 'rule' && p.site.index === index)),
+    )
 
   const quick = (kind: QuickRule) => {
     setQuickMenu(null)
@@ -266,9 +271,13 @@ function RulesTab({ problems }: { problems: Problem[] }) {
           </MenuItem>
         ))}
       </Menu>
-      <RuleDialog open={!!ruleDialog} index={ruleDialog?.index ?? null} initial={ruleDialog?.rule ?? null} onClose={() => setRuleDialog(null)} />
-      <RuleSetDialog open={!!setDialog} index={setDialog?.index ?? null} initial={setDialog?.rs ?? null} onClose={() => setSetDialog(null)} />
-      <RemoveDialog request={remove} onClose={() => setRemove(null)} />
+      {ruleDialog && (
+        <RuleDialog open index={ruleDialog.index} initial={ruleDialog.rule} onClose={() => setRuleDialog(null)} />
+      )}
+      {setDialog && (
+        <RuleSetDialog open index={setDialog.index} initial={setDialog.rs} onClose={() => setSetDialog(null)} />
+      )}
+      {remove && <RemoveDialog request={remove} onClose={() => setRemove(null)} />}
     </>
   )
 }
