@@ -92,6 +92,7 @@ fn validate_name(name: &str) -> Result<(), String> {
     }
 }
 
+#[cfg(any(windows, test))]
 fn path_entries(value: &str) -> Vec<PathEntry> {
     value
         .split(';')
@@ -103,6 +104,7 @@ fn path_entries(value: &str) -> Vec<PathEntry> {
         .collect()
 }
 
+#[cfg(any(windows, test))]
 fn expand(value: &str) -> String {
     #[cfg(windows)]
     {
@@ -114,6 +116,7 @@ fn expand(value: &str) -> String {
     }
 }
 
+#[cfg(windows)]
 fn backup_dir() -> Result<std::path::PathBuf, String> {
     Ok(dirs::home_dir().ok_or("Failed to get home directory")?.join(".ssh-at").join("env-backups"))
 }

@@ -276,11 +276,6 @@ fn hidden(cmd: &mut Command) -> &mut Command {
     cmd.creation_flags(CREATE_NO_WINDOW)
 }
 
-#[cfg(not(windows))]
-fn hidden(cmd: &mut Command) -> &mut Command {
-    cmd
-}
-
 /// Best-effort DNS cache flush after a direct (non-elevated) write.
 #[cfg(test)]
 fn flush_dns() {}
@@ -461,8 +456,7 @@ mod elevated {
         let escaped = shell
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
-            .replace('\r', "")
-            .replace('\n', "");
+            .replace(['\r', '\n'], "");
         let script = format!(
             "do shell script \"{}\" with administrator privileges with prompt \"SSHUI needs to update the hosts file.\"",
             escaped
